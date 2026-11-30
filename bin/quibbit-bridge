@@ -1,0 +1,3539 @@
+#!/usr/bin/env python3
+"""quibbit-bridge — full-model local-first store & real-time P2P sync daemon.
+
+Supports Notes, Tasks, Habits (checks, subtasks, pauses, focus), and Goals
+using the exact schemas of the Quibbit (I Can) mobile app, plus real-time
+continuous sync over UDP broadcast discovery, LAN HTTP, and Tailscale.
+
+Commands (all accept --json):
+  notes  list|add|save|pin|private|rm
+  tasks  list|add|save|done|undone|rm
+  habits list|add|save|rm|check|uncheck|toggle|subtask|focus|pause|resume|heatmap|dailynote
+  goals  list|add|save|progress|rm
+  media  add|list
+  peers  list|add|rm
+  status | sync | daemon | export | import FILE
+  setup | uninstall | shortcuts status|add|remove|later
+  net    [--server URL | --off]   sync over the internet (STUN + relay)
+"""
+from __future__ import annotations
+
+import argparse
+import contextlib
+import datetime as dt
+import fcntl
+import hashlib
+import hmac
+import http.server
+import ipaddress
+import json
+import os
+import re
+import secrets
+import shutil
+import socket
+import socketserver
+import subprocess
+import sys
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
+from pathlib import Path
+from typing import Any
+
+# Writing bytecode into the plugin folder would make Omarchy reload the plugin.
+sys.dont_write_bytecode = True
+sys.path.insert(1, str(Path(__file__).resolve().parent))
+import quibbit_setup
+try:
+    import quibbit_net
+except ImportError:  # internet sync is optional; LAN sync works without it
+    quibbit_net = None
+
+DATA = Path(os.environ.get("XDG_DATA_HOME", Path.home() / ".local/share")) / "quibbit-bridge"
+MEDIA = DATA / "media"
+CONFIG = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "quibbit-bridge" / "config.json"
+
+DEFAULT_HTTP_PORT = 47831
+DEFAULT_UDP_PORT = 47832
+UDP_MULTICAST_GROUP = "239.255.47.83"
+UDP_MAGIC = "QUIBBIT_SYNC_V1"
+
+DEFAULT_CONFIG = {
+    "sync_interval_seconds": 5,
+    "http_port": DEFAULT_HTTP_PORT,
+    "udp_port": DEFAULT_UDP_PORT,
+    "sync_secret": "",
+    "notifications": True,
+    "tailscale_sync": True,
+    "lan_udp_sync": True,
+    "manual_peers": [],
+    "relay_url": "",   # ntfy server for internet sync; empty = LAN/Tailscale only
+    "stun_servers": ["stun.l.google.com:19302", "stun.cloudflare.com:3478"],
+}
+
+REPEAT_KINDS = ("daily", "weekdays", "weekly", "monthly", "yearly")
+HABIT_FREQ_TYPES = ("daily", "weekly", "monthly", "quarterly", "yearly")
+GOAL_STATUSES = ("active", "completed", "overdue")
+CONTACT_VIAS = ("sms", "whatsapp")
+NOTE_COLOR_HEX = {
+    0xFF4F46E5: "#4f46e5",
+    0xFF10B981: "#10b981",
+    0xFFF59E0B: "#f59e0b",
+    0xFFEF4444: "#ef4444",
+    0xFF8B5CF6: "#8b5cf6",
+    0xFF06B6D4: "#06b6d4",
+    0xFFEC4899: "#ec4899",
+}
+HEX_TO_COLOR_VALUE = {v: k for k, v in NOTE_COLOR_HEX.items()}
+
+_REV_COND = threading.Condition()
+
+
+# ------------------------------------------------------------ time & color ---
+
+def utc_now_iso() -> str:
+    return dt.datetime.now(dt.timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def local_now() -> dt.datetime:
+    return dt.datetime.now()
+
+
+def local_now_iso() -> str:
+    return local_now().isoformat(timespec="seconds")
+
+
+def parse_iso_utc(val: Any, fallback: dt.datetime | None = None) -> dt.datetime:
+    if isinstance(val, dt.datetime):
+        return val if val.tzinfo else val.replace(tzinfo=dt.datetime.now().astimezone().tzinfo).astimezone(dt.timezone.utc)
+    if isinstance(val, (int, float)):
+        sec = val / 1000.0 if val > 10_000_000_000 else float(val)
+        return dt.datetime.fromtimestamp(sec, tz=dt.timezone.utc)
+    s = str(val or "").strip()
+    if s:
+        if s.isdigit():
+            num = int(s)
+            sec = num / 1000.0 if num > 10_000_000_000 else float(num)
+            return dt.datetime.fromtimestamp(sec, tz=dt.timezone.utc)
+        try:
+            parsed = dt.datetime.fromisoformat(s.replace("Z", "+00:00"))
+            if parsed.tzinfo is None:
+                parsed = parsed.replace(tzinfo=dt.datetime.now().astimezone().tzinfo)
+            return parsed.astimezone(dt.timezone.utc)
+        except ValueError:
+            pass
+    return fallback or dt.datetime.fromtimestamp(0, tz=dt.timezone.utc)
+
+
+def parse_local_dt(val: Any) -> dt.datetime | None:
+    s = str(val or "").strip()
+    if not s:
+        return None
+    try:
+        parsed = dt.datetime.fromisoformat(s.replace("Z", "+00:00"))
+        if parsed.tzinfo is not None:
+            parsed = parsed.astimezone().replace(tzinfo=None)
+        return parsed
+    except ValueError:
+        return None
+
+
+def ts_ms(val: Any) -> int:
+    return int(parse_iso_utc(val).timestamp() * 1000)
+
+
+def normalize_color_pair(color_hex: Any = None, color_val: Any = None) -> tuple[str, int | None]:
+    val_int: int | None = None
+    if isinstance(color_val, int):
+        val_int = color_val
+    elif isinstance(color_val, str) and color_val.strip():
+        try:
+            s = color_val.strip()
+            val_int = int(s, 16) if s.startswith("0x") else int(s)
+        except ValueError:
+            val_int = None
+
+    hex_str = str(color_hex or "").strip().lower()
+    if hex_str and not hex_str.startswith("#") and re.fullmatch(r"[0-9a-f]{6}", hex_str):
+        hex_str = "#" + hex_str
+
+    if val_int is None and hex_str:
+        if hex_str in HEX_TO_COLOR_VALUE:
+            val_int = HEX_TO_COLOR_VALUE[hex_str]
+        elif re.fullmatch(r"#[0-9a-f]{6}", hex_str):
+            val_int = 0xFF000000 | int(hex_str[1:], 16)
+    if not hex_str and val_int is not None:
+        if val_int in NOTE_COLOR_HEX:
+            hex_str = NOTE_COLOR_HEX[val_int]
+        else:
+            hex_str = f"#{val_int & 0xFFFFFF:06x}"
+    return hex_str, val_int
+
+
+# --------------------------------------------------------- storage & locking ---
+
+def _ensure() -> None:
+    DATA.mkdir(parents=True, exist_ok=True)
+    MEDIA.mkdir(parents=True, exist_ok=True)
+
+
+@contextlib.contextmanager
+def store_lock(shared: bool = False):
+    _ensure()
+    lock_path = DATA / ".store.lock"
+    with open(lock_path, "a+") as f:
+        fcntl.flock(f.fileno(), fcntl.LOCK_SH if shared else fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(f.fileno(), fcntl.LOCK_UN)
+
+
+def _read_json(name: str, default: Any) -> Any:
+    _ensure()
+    p = DATA / f"{name}.json"
+    if not p.exists():
+        return default
+    try:
+        return json.loads(p.read_text(encoding="utf-8"))
+    except (json.JSONDecodeError, OSError):
+        return default
+
+
+def _write_json(name: str, obj: Any) -> None:
+    _ensure()
+    p = DATA / f"{name}.json"
+    tmp = DATA / f".{name}.{os.getpid()}.{threading.get_ident()}.tmp"
+    tmp.write_text(json.dumps(obj, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    tmp.replace(p)
+
+
+def load_config() -> dict[str, Any]:
+    if CONFIG.exists():
+        try:
+            loaded = json.loads(CONFIG.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                return {**DEFAULT_CONFIG, **loaded}
+        except (json.JSONDecodeError, OSError):
+            pass
+    CONFIG.parent.mkdir(parents=True, exist_ok=True)
+    CONFIG.write_text(json.dumps(DEFAULT_CONFIG, indent=2) + "\n", encoding="utf-8")
+    try:
+        CONFIG.chmod(0o600)
+    except OSError:
+        pass
+    return dict(DEFAULT_CONFIG)
+
+
+def save_config(cfg: dict[str, Any]) -> None:
+    CONFIG.parent.mkdir(parents=True, exist_ok=True)
+    tmp = CONFIG.with_suffix(".tmp")
+    tmp.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
+    tmp.replace(CONFIG)
+    try:
+        CONFIG.chmod(0o600)
+    except OSError:
+        pass
+
+
+def get_meta() -> dict[str, Any]:
+    meta = _read_json("meta", {})
+    if not isinstance(meta, dict):
+        meta = {}
+    changed = False
+    if not meta.get("deviceId"):
+        meta["deviceId"] = uuid.uuid4().hex[:16]
+        changed = True
+    if not meta.get("deviceName"):
+        meta["deviceName"] = socket.gethostname() or "omarchy"
+        changed = True
+    if "rev" not in meta:
+        meta["rev"] = 1
+        changed = True
+    if "schemaVersion" not in meta:
+        meta["schemaVersion"] = 2
+        changed = True
+    if changed:
+        _write_json("meta", meta)
+    return meta
+
+
+def bump_rev(reason: str = "local") -> int:
+    meta = get_meta()
+    meta["rev"] = int(meta.get("rev", 0)) + 1
+    meta["lastMutationAt"] = utc_now_iso()
+    meta["lastMutationReason"] = reason
+    _write_json("meta", meta)
+    rev_file = DATA / ".rev"
+    tmp = DATA / f".rev.{os.getpid()}.tmp"
+    tmp.write_text(f"{meta['rev']}\n", encoding="utf-8")
+    tmp.replace(rev_file)
+    with _REV_COND:
+        _REV_COND.notify_all()
+    return meta["rev"]
+
+
+def notify_daemon_udp(cfg: dict[str, Any]) -> None:
+    """Poke the local daemon immediately over loopback UDP after any CLI mutation."""
+    try:
+        meta = get_meta()
+        msg = json.dumps({
+            "magic": UDP_MAGIC,
+            "type": "local_changed",
+            "deviceId": meta["deviceId"],
+            "rev": meta["rev"],
+        }).encode("utf-8")
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        sock.sendto(msg, ("127.0.0.1", int(cfg.get("udp_port", DEFAULT_UDP_PORT))))
+        sock.close()
+    except OSError:
+        pass
+
+
+def _out(obj: Any, as_json: bool) -> None:
+    if as_json:
+        print(json.dumps(obj, ensure_ascii=False))
+    elif isinstance(obj, list):
+        for it in obj:
+            if isinstance(it, dict):
+                label = it.get("title") or it.get("name") or it.get("id", "")
+                ident = str(it.get("id", ""))[:8]
+                print(f"{ident:10s} {label}")
+            else:
+                print(str(it))
+    else:
+        print(json.dumps(obj, indent=2, ensure_ascii=False))
+
+
+# ---------------------------------------------------- schema normalization ---
+
+def normalize_categories(values: Any) -> list[str]:
+    if not isinstance(values, list):
+        values = [values] if values else []
+    out: list[str] = []
+    for v in values:
+        s = str(v or "").strip()
+        if s and s not in out:
+            out.append(s)
+    return out or ["Main tasks"]
+
+
+def normalize_note(raw: dict[str, Any]) -> dict[str, Any]:
+    created_raw = raw.get("createdAt") or raw.get("created_at") or raw.get("updatedAt") or utc_now_iso()
+    updated_raw = raw.get("updatedAt") or raw.get("updated_at") or created_raw
+    created_iso = parse_iso_utc(created_raw).isoformat().replace("+00:00", "Z")
+    updated_iso = parse_iso_utc(updated_raw).isoformat().replace("+00:00", "Z")
+    color_hex, color_val = normalize_color_pair(raw.get("color"), raw.get("colorValue"))
+    title = str(raw.get("title") or "").strip()
+    content = str(raw.get("content") or raw.get("note") or raw.get("text") or "")
+    return {
+        "id": str(raw.get("id") or uuid.uuid4().hex[:12]),
+        "title": title,
+        "content": content,
+        "createdAt": created_iso,
+        "updatedAt": updated_iso,
+        "isPinned": bool(raw.get("isPinned", False)),
+        "colorValue": color_val,
+        "color": color_hex,
+        "category": str(raw.get("category") or "General").strip() or "General",
+        "isPrivate": bool(raw.get("isPrivate", False)),
+    }
+
+
+def _migrate_v1_priority(raw_prio: Any) -> int:
+    # Old bridge v1 used 0=none, 1=low, 2=med, 3=high.
+    # Mobile TaskItem uses 1=Urgent, 2=High, 3=Medium, 4=Normal.
+    try:
+        p = int(raw_prio)
+    except (TypeError, ValueError):
+        return 4
+    return {3: 1, 2: 2, 1: 3, 0: 4}.get(p, 4)
+
+
+def normalize_task(raw: dict[str, Any], from_v1: bool = False) -> dict[str, Any]:
+    created_iso = parse_iso_utc(raw.get("createdAt") or raw.get("updatedAt") or utc_now_iso()).isoformat().replace("+00:00", "Z")
+    updated_iso = parse_iso_utc(raw.get("updatedAt") or created_iso).isoformat().replace("+00:00", "Z")
+
+    cats_raw = raw.get("categories") if "categories" in raw else raw.get("cats")
+    fallback_cat = str(raw.get("category") or "Main tasks").strip() or "Main tasks"
+    if isinstance(cats_raw, list) and len(cats_raw) > 0:
+        categories = normalize_categories(cats_raw)
+    else:
+        categories = normalize_categories([fallback_cat])
+
+    completed = bool(raw.get("completed") if "completed" in raw else raw.get("done", False))
+    description = raw.get("description") if "description" in raw else raw.get("desc")
+    if description == "":
+        description = None
+
+    reminder_at = raw.get("reminderAt")
+    if reminder_at is None and raw.get("due"):
+        due_str = str(raw.get("due") or "").strip()
+        if due_str:
+            reminder_at = due_str if "T" in due_str else f"{due_str}T09:00:00"
+    if reminder_at == "":
+        reminder_at = None
+
+    completed_at = raw.get("completedAt")
+    if completed and not completed_at:
+        completed_at = updated_iso
+    if not completed:
+        completed_at = None
+
+    if from_v1 and "completed" not in raw:
+        priority = _migrate_v1_priority(raw.get("priority", 0))
+    else:
+        try:
+            priority = int(raw.get("priority", 4))
+        except (TypeError, ValueError):
+            priority = 4
+        if priority < 1 or priority > 4:
+            priority = 4
+
+    via = raw.get("contactVia")
+    if via not in CONTACT_VIAS:
+        via = None
+
+    repeat = raw.get("repeat")
+    if repeat not in REPEAT_KINDS:
+        repeat = None
+    try:
+        repeat_interval = max(1, min(365, int(raw.get("repeatInterval", 1) or 1)))
+    except (TypeError, ValueError):
+        repeat_interval = 1
+    repeat_until = raw.get("repeatUntil") or None
+    if not reminder_at:
+        repeat = None
+        repeat_interval = 1
+        repeat_until = None
+
+    due_short = ""
+    if reminder_at:
+        due_short = str(reminder_at)[:10]
+
+    imgs = raw.get("imagePaths") or raw.get("images") or []
+    if not isinstance(imgs, list):
+        imgs = []
+    imgs = [str(x) for x in imgs if str(x).strip()]
+
+    out: dict[str, Any] = {
+        "id": str(raw.get("id") or uuid.uuid4().hex[:12]),
+        "title": str(raw.get("title") or "").strip(),
+        "description": description,
+        "imagePaths": imgs,
+        "category": categories[0],
+        "categories": categories,
+        "completed": completed,
+        "reminderAt": reminder_at,
+        "createdAt": created_iso,
+        "completedAt": completed_at,
+        "linkedAt": raw.get("linkedAt") or None,
+        "linkedGoalId": raw.get("linkedGoalId") or None,
+        "linkedGoalTitle": raw.get("linkedGoalTitle") or None,
+        "priority": priority,
+        "updatedAt": updated_iso,
+        # Compat fields for QML / CLI callers
+        "desc": description or "",
+        "due": due_short,
+        "cats": [c for c in categories if c != "Main tasks"] if categories == ["Main tasks"] else categories,
+        "done": completed,
+    }
+    if raw.get("contactName"):
+        out["contactName"] = str(raw["contactName"])
+    if raw.get("contactPhone"):
+        out["contactPhone"] = str(raw["contactPhone"])
+    if via:
+        out["contactVia"] = via
+    if repeat:
+        out["repeat"] = repeat
+        if repeat_interval != 1:
+            out["repeatInterval"] = repeat_interval
+        if repeat_until:
+            out["repeatUntil"] = repeat_until
+    return out
+
+
+def normalize_goal(raw: dict[str, Any]) -> dict[str, Any]:
+    created_iso = parse_iso_utc(raw.get("createdAt") or utc_now_iso()).isoformat().replace("+00:00", "Z")
+    updated_iso = parse_iso_utc(raw.get("updatedAt") or created_iso).isoformat().replace("+00:00", "Z")
+    default_deadline = (dt.datetime.now() + dt.timedelta(days=30)).isoformat(timespec="seconds")
+    deadline = str(raw.get("deadline") or default_deadline).strip()
+    try:
+        progress = max(0.0, min(1.0, float(raw.get("progress", 0.0))))
+    except (TypeError, ValueError):
+        progress = 0.0
+    dl_dt = parse_local_dt(deadline)
+    is_overdue = bool(dl_dt and dl_dt.date() < dt.date.today() and progress < 1.0)
+    status = str(raw.get("status") or "").strip().lower()
+    if status not in GOAL_STATUSES:
+        status = "completed" if progress >= 1.0 else ("overdue" if is_overdue else "active")
+    color_hex, color_val = normalize_color_pair(raw.get("color"), raw.get("colorValue"))
+    linked_notes = raw.get("linkedNoteIds") or []
+    if not isinstance(linked_notes, list):
+        linked_notes = []
+    return {
+        "id": str(raw.get("id") or uuid.uuid4().hex[:12]),
+        "title": str(raw.get("title") or "").strip(),
+        "description": str(raw.get("description") or "").strip(),
+        "progress": round(progress, 4),
+        "deadline": deadline,
+        "createdAt": created_iso,
+        "updatedAt": updated_iso,
+        "status": status,
+        "category": str(raw.get("category") or "Personal").strip() or "Personal",
+        "colorValue": color_val,
+        "color": color_hex,
+        "linkedNoteIds": [str(x) for x in linked_notes if str(x).strip()],
+    }
+
+
+def normalize_habit_def(raw: dict[str, Any]) -> dict[str, Any]:
+    created_iso = parse_iso_utc(raw.get("createdAt") or utc_now_iso()).isoformat().replace("+00:00", "Z")
+    updated_iso = parse_iso_utc(raw.get("updatedAt") or created_iso).isoformat().replace("+00:00", "Z")
+    freq = raw.get("frequencyType")
+    if freq not in HABIT_FREQ_TYPES:
+        freq = "daily"
+    htype = raw.get("habitType")
+    if htype not in ("standard", "focus"):
+        htype = None
+    focus_min = raw.get("focusTargetMinutes")
+    if htype == "focus":
+        try:
+            focus_min = max(1, int(focus_min or 30))
+        except (TypeError, ValueError):
+            focus_min = 30
+    weekdays = raw.get("allowedWeekdays")
+    if isinstance(weekdays, list):
+        weekdays = sorted({int(x) for x in weekdays if 1 <= int(x) <= 7}) or None
+    else:
+        weekdays = None
+    monthdays = raw.get("allowedMonthDays")
+    if isinstance(monthdays, list):
+        monthdays = sorted({int(x) for x in monthdays if 1 <= int(x) <= 31}) or None
+    else:
+        monthdays = None
+    sub_tasks = raw.get("subTasks")
+    if isinstance(sub_tasks, list):
+        sub_tasks = [str(x).strip() for x in sub_tasks if str(x).strip()] or None
+    else:
+        sub_tasks = None
+    sub_rem = raw.get("subTaskReminders")
+    if not isinstance(sub_rem, dict) or not sub_rem:
+        sub_rem = None
+    linked_ids = raw.get("linkedTaskIds")
+    if isinstance(linked_ids, list):
+        linked_ids = [str(x).strip() for x in linked_ids if str(x).strip()] or None
+    else:
+        linked_ids = None
+    req_count = raw.get("requiredTaskCount")
+    try:
+        req_count = int(req_count) if req_count is not None else None
+    except (TypeError, ValueError):
+        req_count = None
+    try:
+        hid = int(raw["id"])
+    except (KeyError, TypeError, ValueError):
+        hid = int(hashlib.sha1(f"{raw.get('name','')}:{created_iso}".encode()).hexdigest()[:4], 16) % 8000 + 1000
+    try:
+        score = max(1, int(raw.get("score", 1)))
+    except (TypeError, ValueError):
+        score = 1
+    return {
+        "id": hid,
+        "name": str(raw.get("name") or "").strip(),
+        "score": score,
+        "createdAt": created_iso,
+        "deletedAt": raw.get("deletedAt") or None,
+        "allowedWeekdays": weekdays,
+        "allowedMonthDays": monthdays,
+        "reminderAt": raw.get("reminderAt") or None,
+        "linkedTaskIds": linked_ids,
+        "requiredTaskCount": req_count,
+        "subTasks": sub_tasks,
+        "subTaskReminders": sub_rem,
+        "frequencyType": freq,
+        "habitType": htype,
+        "focusTargetMinutes": focus_min,
+        "updatedAt": updated_iso,
+    }
+
+
+def ensure_migrated() -> None:
+    meta = _read_json("meta", {})
+    if isinstance(meta, dict) and meta.get("schemaVersion", 0) >= 2:
+        return
+    # Migrate v1 notes.json and tasks.json cleanly
+    raw_notes = _read_json("notes", [])
+    if isinstance(raw_notes, list) and raw_notes:
+        _write_json("notes", [normalize_note(n) for n in raw_notes if isinstance(n, dict)])
+    elif not (DATA / "notes.json").exists():
+        _write_json("notes", [])
+
+    raw_tasks = _read_json("tasks", [])
+    if isinstance(raw_tasks, list) and raw_tasks:
+        _write_json("tasks", [normalize_task(t, from_v1=True) for t in raw_tasks if isinstance(t, dict)])
+    elif not (DATA / "tasks.json").exists():
+        _write_json("tasks", [])
+
+    if not (DATA / "habits.json").exists():
+        _write_json("habits", {
+            "definitions": [],
+            "checks": [],
+            "pauses": [],
+            "subTaskChecks": [],
+            "taskOverrides": [],
+            "focusProgress": [],
+            "dailyNotes": [],
+        })
+    if not (DATA / "goals.json").exists():
+        _write_json("goals", [])
+    if not (DATA / "tombstones.json").exists():
+        _write_json("tombstones", {})
+
+    meta = get_meta()
+    meta["schemaVersion"] = 2
+    _write_json("meta", meta)
+
+
+def load_notes() -> list[dict[str, Any]]:
+    ensure_migrated()
+    data = _read_json("notes", [])
+    return [normalize_note(n) for n in data if isinstance(n, dict)]
+
+
+def save_notes(items: list[dict[str, Any]]) -> None:
+    _write_json("notes", [normalize_note(n) for n in items])
+
+
+def load_tasks() -> list[dict[str, Any]]:
+    ensure_migrated()
+    data = _read_json("tasks", [])
+    return [normalize_task(t) for t in data if isinstance(t, dict)]
+
+
+def save_tasks(items: list[dict[str, Any]]) -> None:
+    _write_json("tasks", [normalize_task(t) for t in items])
+
+
+def load_goals() -> list[dict[str, Any]]:
+    ensure_migrated()
+    data = _read_json("goals", [])
+    return [normalize_goal(g) for g in data if isinstance(g, dict)]
+
+
+def save_goals(items: list[dict[str, Any]]) -> None:
+    _write_json("goals", [normalize_goal(g) for g in items])
+
+
+def load_habits_bundle() -> dict[str, Any]:
+    ensure_migrated()
+    b = _read_json("habits", {})
+    if not isinstance(b, dict):
+        b = {}
+    return {
+        "definitions": [normalize_habit_def(h) for h in b.get("definitions", []) if isinstance(h, dict)],
+        "checks": list(b.get("checks", [])),
+        "pauses": list(b.get("pauses", [])),
+        "subTaskChecks": list(b.get("subTaskChecks", [])),
+        "taskOverrides": list(b.get("taskOverrides", [])),
+        "focusProgress": list(b.get("focusProgress", [])),
+        "dailyNotes": list(b.get("dailyNotes", [])),
+    }
+
+
+def save_habits_bundle(bundle: dict[str, Any]) -> None:
+    _write_json("habits", bundle)
+
+
+def load_tombstones() -> dict[str, str]:
+    ensure_migrated()
+    t = _read_json("tombstones", {})
+    return t if isinstance(t, dict) else {}
+
+
+def save_tombstones(tomb: dict[str, str]) -> None:
+    # Prune tombstones older than 90 days
+    cutoff = dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=90)
+    kept = {k: v for k, v in tomb.items() if parse_iso_utc(v) >= cutoff}
+    _write_json("tombstones", kept)
+
+
+def record_tombstone(collection: str, item_id: str) -> None:
+    tomb = load_tombstones()
+    tomb[f"{collection}:{item_id}"] = utc_now_iso()
+    save_tombstones(tomb)
+
+
+# ------------------------------------------------------------ pairing/auth ---
+
+AUTH_WINDOW_SEC = 300
+_PAIR_ALPHABET = "ABCDEFGHJKMNPQRSTUVWXYZ23456789"
+MEDIA_NAME_RE = re.compile(r"[A-Za-z0-9_-][A-Za-z0-9._-]*")
+
+
+def _clean_code(code: Any) -> str:
+    return re.sub(r"[^A-Z0-9]", "", str(code or "").upper())
+
+
+def format_code(code: str) -> str:
+    c = _clean_code(code)
+    return "-".join(c[i:i + 4] for i in range(0, len(c), 4))
+
+
+def ensure_pairing(cfg: dict[str, Any], reset: bool = False) -> str:
+    """Return the pairing code, creating one on first use. Sync never runs open."""
+    if reset or not _clean_code(cfg.get("sync_secret")):
+        cfg["sync_secret"] = format_code("".join(secrets.choice(_PAIR_ALPHABET) for _ in range(12)))
+        save_config(cfg)
+    return format_code(cfg["sync_secret"])
+
+
+def _hmac_hex(cfg: dict[str, Any], message: str) -> str:
+    key = _clean_code(cfg.get("sync_secret")).encode()
+    return hmac.new(key, message.encode(), hashlib.sha256).hexdigest()
+
+
+def sign_request(cfg: dict[str, Any], method: str, path: str, ts: str, body: bytes) -> str:
+    return _hmac_hex(cfg, f"{method}\n{path}\n{ts}\n{hashlib.sha256(body).hexdigest()}")
+
+
+def request_is_authorized(cfg: dict[str, Any], method: str, path: str, ts: str, sig: str, body: bytes) -> bool:
+    if not _clean_code(cfg.get("sync_secret")):
+        return False
+    try:
+        if abs(time.time() - int(ts)) > AUTH_WINDOW_SEC:
+            return False
+    except (TypeError, ValueError):
+        return False
+    return hmac.compare_digest(sign_request(cfg, method, path, ts, body), str(sig or ""))
+
+
+def firewall_blocks_lan(cfg: dict[str, Any]) -> bool:
+    """True when ufw is on and has no rule for the sync port."""
+    try:
+        if "ENABLED=yes" not in Path("/etc/ufw/ufw.conf").read_text():
+            return False
+        rules = Path("/etc/ufw/user.rules").read_text()
+    except OSError:
+        return False
+    return f"--dport {int(cfg.get('http_port', DEFAULT_HTTP_PORT))} " not in rules
+
+
+def cmd_when(a, _cfg):
+    """Preview how a reminder phrase will be understood."""
+    when = _normalize_reminder_input(a.text)
+    parsed = parse_local_dt(when)
+    if not parsed:
+        raise ValueError(f"time not understood: '{a.text}'")
+    return {"ok": True, "when": when, "label": f"{parsed:%a %d %b}, {clock12(parsed)}", "past": parsed.replace(tzinfo=None) < dt.datetime.now()}
+
+
+def cmd_pair(a, cfg):
+    code = ensure_pairing(cfg, reset=getattr(a, "reset", False))
+    if getattr(a, "code", None):
+        if len(_clean_code(a.code)) < 8:
+            return {"ok": False, "error": "pairing code needs at least 8 letters/digits"}
+        cfg["sync_secret"] = format_code(a.code)
+        save_config(cfg)
+        code = cfg["sync_secret"]
+    if getattr(a, "reset", False) or getattr(a, "code", None):
+        subprocess.run(["systemctl", "--user", "try-restart", "quibbit-bridge.service"],
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    out = {
+        "ok": True,
+        "pairingCode": code,
+        "lanIps": get_local_lan_ips(),
+        "tailscaleIp": get_tailscale_info()[0],
+        "firewallBlocksLan": firewall_blocks_lan(cfg),
+    }
+    if out["firewallBlocksLan"]:
+        out["firewallFix"] = ("sudo ufw allow from 192.168.0.0/16 to any port 47831 proto tcp && "
+                              "sudo ufw allow from 192.168.0.0/16 to any port 47832 proto udp")
+    return out
+
+
+# --------------------------------------------------------------- notes CLI ---
+
+def notes_list(a, _cfg):
+    with store_lock(shared=True):
+        notes = load_notes()
+    if not getattr(a, "include_private", False):
+        pass  # Return all; UI handles eye toggle for private notes
+    search = (getattr(a, "search", "") or "").lower().strip()
+    cat = (getattr(a, "category", "") or "").lower().strip()
+    out = []
+    for n in notes:
+        if cat and n.get("category", "General").lower() != cat:
+            continue
+        if search and search not in (n.get("title", "") + "\n" + n.get("content", "")).lower():
+            continue
+        out.append(n)
+    out.sort(key=lambda x: (0 if x.get("isPinned") else 1, -ts_ms(x.get("updatedAt"))))
+    return out
+
+
+def notes_add(a, cfg):
+    with store_lock():
+        notes = load_notes()
+        now = utc_now_iso()
+        title = (a.title or (a.text.splitlines()[0][:80] if a.text else "") or "Untitled").strip()
+        color_hex, color_val = normalize_color_pair(getattr(a, "color", ""), getattr(a, "color_value", None))
+        note = normalize_note({
+            "id": uuid.uuid4().hex[:12],
+            "title": title,
+            "content": a.text or "",
+            "createdAt": now,
+            "updatedAt": now,
+            "isPinned": bool(getattr(a, "pinned", False)),
+            "color": color_hex,
+            "colorValue": color_val,
+            "category": getattr(a, "category", None) or "General",
+            "isPrivate": bool(getattr(a, "private", False)),
+        })
+        notes.insert(0, note)
+        save_notes(notes)
+        bump_rev("notes.add")
+    notify_daemon_udp(cfg)
+    return {"id": note["id"], "note": note}
+
+
+def notes_save(a, cfg):
+    with store_lock():
+        notes = load_notes()
+        for n in notes:
+            if n["id"] == a.id:
+                if a.title is not None:
+                    n["title"] = a.title
+                if a.content is not None:
+                    n["content"] = a.content
+                if getattr(a, "color", None) is not None or getattr(a, "color_value", None) is not None:
+                    hx, val = normalize_color_pair(getattr(a, "color", None), getattr(a, "color_value", None))
+                    n["color"] = hx
+                    n["colorValue"] = val
+                if getattr(a, "category", None) is not None:
+                    n["category"] = a.category or "General"
+                if getattr(a, "pinned", None) is not None:
+                    n["isPinned"] = a.pinned
+                if getattr(a, "private", None) is not None:
+                    n["isPrivate"] = a.private
+                n["updatedAt"] = utc_now_iso()
+                save_notes(notes)
+                bump_rev("notes.save")
+                notify_daemon_udp(cfg)
+                return {"ok": True, "note": n}
+    return {"ok": False, "error": "note not found"}
+
+
+def notes_pin(a, cfg):
+    with store_lock():
+        notes = load_notes()
+        for n in notes:
+            if n["id"] == a.id:
+                n["isPinned"] = not bool(n.get("isPinned", False)) if a.state is None else (a.state == "on")
+                n["updatedAt"] = utc_now_iso()
+                save_notes(notes)
+                bump_rev("notes.pin")
+                notify_daemon_udp(cfg)
+                return {"ok": True, "isPinned": n["isPinned"]}
+    return {"ok": False, "error": "note not found"}
+
+
+def notes_private(a, cfg):
+    with store_lock():
+        notes = load_notes()
+        for n in notes:
+            if n["id"] == a.id:
+                n["isPrivate"] = not bool(n.get("isPrivate", False)) if a.state is None else (a.state == "on")
+                n["updatedAt"] = utc_now_iso()
+                save_notes(notes)
+                bump_rev("notes.private")
+                notify_daemon_udp(cfg)
+                return {"ok": True, "isPrivate": n["isPrivate"]}
+    return {"ok": False, "error": "note not found"}
+
+
+def notes_rm(a, cfg):
+    with store_lock():
+        notes = load_notes()
+        kept = [n for n in notes if n["id"] != a.id]
+        if len(kept) != len(notes):
+            save_notes(kept)
+            record_tombstone("notes", a.id)
+            bump_rev("notes.rm")
+            notify_daemon_udp(cfg)
+    return {"ok": True}
+
+
+# --------------------------------------------------------------- tasks CLI ---
+
+_DATE_TOKENS = {"today": 0, "tomorrow": 1, "tod": 0, "tmr": 1}
+
+
+def parse_due_tokens(text: str) -> tuple[str, str]:
+    """Pull `@today`, `@tomorrow`, `@mon`, `@2026-12-01`, `@18:30` out of text."""
+    due_date = ""
+    due_time = ""
+    out = text
+    for tok in re.findall(r"@([A-Za-z0-9:_-]+)", text):
+        low = tok.lower()
+        date_val = None
+        if low in _DATE_TOKENS:
+            date_val = dt.date.today() + dt.timedelta(days=_DATE_TOKENS[low])
+        elif low in ("mon", "tue", "wed", "thu", "fri", "sat", "sun"):
+            want = ("mon", "tue", "wed", "thu", "fri", "sat", "sun").index(low)
+            today = dt.date.today()
+            date_val = today + dt.timedelta(days=(want - today.weekday()) % 7 or 7)
+        elif re.fullmatch(r"\d{1,2}:\d{2}", low):
+            hh, mm = map(int, low.split(":"))
+            if 0 <= hh <= 23 and 0 <= mm <= 59:
+                due_time = f"{hh:02d}:{mm:02d}:00"
+                out = re.sub(r"\s*@" + re.escape(tok) + r"\b", "", out).strip()
+                continue
+        else:
+            try:
+                date_val = dt.date.fromisoformat(low)
+            except ValueError:
+                m = re.fullmatch(r"(\d{1,2})[/-](\d{1,2})", low)
+                if m:
+                    try:
+                        date_val = dt.date(dt.date.today().year, int(m.group(2)), int(m.group(1)))
+                    except ValueError:
+                        date_val = None
+        if date_val:
+            due_date = date_val.isoformat()
+            out = re.sub(r"\s*@" + re.escape(tok) + r"\b", "", out).strip()
+    if due_time and not due_date:
+        due_date = dt.date.today().isoformat()
+    if due_date:
+        return out.strip(), f"{due_date}T{due_time or '09:00:00'}"
+    return out.strip(), ""
+
+
+def _add_months(base: dt.datetime, months: int) -> dt.datetime:
+    total = base.month - 1 + months
+    y = base.year + total // 12
+    m = total % 12 + 1
+    next_m = dt.date(y + (1 if m == 12 else 0), 1 if m == 12 else m + 1, 1)
+    last_day = (next_m - dt.timedelta(days=1)).day
+    day = min(base.day, last_day)
+    return base.replace(year=y, month=m, day=day)
+
+
+def next_repeat_datetime(from_dt: dt.datetime, kind: str, interval: int = 1, until_dt: dt.datetime | None = None) -> dt.datetime | None:
+    n = max(1, interval)
+    now = dt.datetime.now()
+    d = from_dt
+    months_step = 0
+    for _ in range(5000):
+        if kind == "daily":
+            d = d + dt.timedelta(days=n)
+        elif kind == "weekdays":
+            d = d + dt.timedelta(days=1)
+            while d.weekday() >= 5:
+                d = d + dt.timedelta(days=1)
+        elif kind == "weekly":
+            d = d + dt.timedelta(days=7 * n)
+        elif kind == "monthly":
+            months_step += n
+            d = _add_months(from_dt, months_step)
+        elif kind == "yearly":
+            months_step += 12 * n
+            d = _add_months(from_dt, months_step)
+        else:
+            return None
+        if d > now:
+            break
+    if until_dt and d > until_dt.replace(hour=23, minute=59, second=59):
+        return None
+    return d
+
+
+def _task_due_bucket(task: dict[str, Any]) -> str:
+    rem = str(task.get("reminderAt") or task.get("due") or "").strip()
+    if not rem:
+        return "nodate"
+    day_str = rem[:10]
+    today = dt.date.today().isoformat()
+    if day_str < today:
+        return "overdue"
+    if day_str == today:
+        return "today"
+    return "upcoming"
+
+
+def tasks_list(a, _cfg):
+    with store_lock(shared=True):
+        items = load_tasks()
+    flt = (getattr(a, "filter", "all") or "all").lower()
+    search = (getattr(a, "search", "") or "").lower().strip()
+    tag = (getattr(a, "tag", "") or "").lower().strip()
+    goal_id = (getattr(a, "goal", "") or "").strip()
+    out = []
+    for t in items:
+        done = bool(t.get("completed", t.get("done", False)))
+        if flt == "done" and not done:
+            continue
+        if flt in ("all", "today", "upcoming", "overdue") and done:
+            continue
+        bucket = _task_due_bucket(t)
+        if flt == "overdue" and bucket != "overdue":
+            continue
+        if flt == "today" and bucket not in ("today", "overdue"):
+            continue
+        if flt == "upcoming" and bucket not in ("today", "upcoming", "overdue"):
+            continue
+        if goal_id and t.get("linkedGoalId") != goal_id:
+            continue
+        if search:
+            hay = " ".join([
+                str(t.get("title", "")),
+                str(t.get("description") or ""),
+                str(t.get("contactName") or ""),
+                str(t.get("linkedGoalTitle") or ""),
+                " ".join(t.get("categories") or []),
+            ]).lower()
+            if search not in hay:
+                continue
+        if tag and tag not in [c.lower() for c in (t.get("categories") or [])]:
+            continue
+        out.append(t)
+    # Sort open tasks by priority (1..4), then reminderAt, then updatedAt desc
+    out.sort(key=lambda x: (
+        1 if x.get("completed") else 0,
+        int(x.get("priority", 4)),
+        str(x.get("reminderAt") or "9999"),
+        -ts_ms(x.get("updatedAt")),
+    ))
+    return out
+
+
+_WEEKDAY_WORDS = ("monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday")
+_DAY_PART = {"subah": 9, "morning": 9, "dopahar": 13, "dopehar": 13, "afternoon": 15,
+             "sham": 18, "shaam": 18, "evening": 18, "raat": 21, "night": 21, "tonight": 20}
+
+
+def parse_natural(text: str, now: dt.datetime | None = None) -> tuple[str, str, int | None, str | None]:
+    """'kal 6 baje Ahmad ko call p1' -> (title, reminder_iso, priority, repeat).
+
+    Words are removed from the title only when they were understood.
+    """
+    now = now or local_now().replace(tzinfo=None)
+    out = f" {text} "
+    priority: int | None = None
+    repeat: str | None = None
+
+    def take(pattern: str):
+        nonlocal out
+        m = re.search(pattern, out, re.IGNORECASE)
+        if m:
+            out = out[:m.start()] + " " + out[m.end():]
+        return m
+
+    m = take(r"(?<=\s)(?:!?p([1-4]))(?=\s)")
+    if m:
+        priority = int(m.group(1))
+    elif take(r"(?<=\s)(?:urgent|zaroori)(?=\s)"):
+        priority = 1
+    if take(r"(?<=\s)(?:every\s*day|har\s+roz|rozana)(?=\s)"):
+        repeat = "daily"
+    elif take(r"(?<=\s)(?:every\s+week|har\s+haft[ae])(?=\s)"):
+        repeat = "weekly"
+
+    units = r"(m|min|mins|minute|minutes|h|hr|hrs|hour|hours|ghanta|ghante|ghantay|d|day|days|din)"
+    m = take(rf"(?<=\s)in\s+(\d{{1,3}})\s*{units}(?=\s)") or take(rf"(?<=\s)(\d{{1,3}})\s*{units}\s+(?:baad|bad)(?=\s)")
+    if m:
+        n, u = int(m.group(1)), m.group(2).lower()
+        step = dt.timedelta(minutes=n) if u.startswith("m") else (
+            dt.timedelta(days=n) if u.startswith("d") else dt.timedelta(hours=n))
+        when = (now + step).replace(second=0, microsecond=0)
+        return " ".join(out.split()), when.isoformat(), priority, repeat
+
+    day: dt.date | None = None
+    m = take(r"(?<=\s)(\d{4}-\d{2}-\d{2})(?=[\sT])")
+    if m:
+        try:
+            day = dt.date.fromisoformat(m.group(1))
+        except ValueError as exc:
+            raise ValueError(f"no such date: {m.group(1)}") from exc
+    else:
+        for pattern, offset in ((r"day\s+after\s+tomorrow|parson|parso", 2),
+                                (r"tom+or+ow|tmrw|tmr|kal", 1), (r"today|aaj", 0)):
+            if take(rf"(?<=\s)(?:{pattern})(?=\s)"):
+                day = now.date() + dt.timedelta(days=offset)
+                break
+        if day is None:
+            m = take(rf"(?<=\s)(?:next\s+|on\s+)?({'|'.join(_WEEKDAY_WORDS)})(?=\s)")
+            if m:
+                want = _WEEKDAY_WORDS.index(m.group(1).lower())
+                day = now.date() + dt.timedelta(days=(want - now.weekday()) % 7 or 7)
+        if day is None and take(r"(?<=\s)next\s+week(?=\s)"):
+            day = now.date() + dt.timedelta(days=7)
+
+    part = None
+    m = take(rf"(?<=\s)({'|'.join(_DAY_PART)})(?:\s+(?:ko|mein|me))?(?=\s)")
+    if m:
+        part = m.group(1).lower()
+        if part == "tonight" and day is None:
+            day = now.date()
+
+    hour = minute = None
+    ambiguous = False
+    m = (take(r"(?<=[\sT])(?:at\s+)?(\d{1,2})(?::(\d{2}))?\s*(am|pm)(?=\s)")
+         or take(r"(?<=[\sT])(?:at\s+)?(\d{1,2})(?::(\d{2}))?\s*(baje|bajay)(?=\s)")
+         or take(r"(?<=[\sT])(?:at\s+)?(\d{1,2}):(\d{2})(?::\d{2})?()(?=\s)"))
+    if m:
+        hour, minute, suffix = int(m.group(1)), int(m.group(2) or 0), (m.group(3) or "").lower()
+        if hour > 23 or minute > 59 or (suffix in ("am", "pm") and not 1 <= hour <= 12):
+            raise ValueError(f"no such time: {m.group(0).strip()}")
+        if suffix == "am":
+            hour %= 12
+        elif suffix == "pm":
+            hour = hour % 12 + 12
+        elif part and hour <= 12:
+            if part in ("subah", "morning"):
+                hour %= 12
+            elif not (part in ("dopahar", "dopehar") and hour in (11, 12)):
+                hour = hour % 12 + 12
+        elif suffix and 1 <= hour <= 12:
+            ambiguous = True
+
+    if hour is None and day is None and part is None:
+        return " ".join(out.split()) if (priority or repeat) else text.strip(), "", priority, repeat
+    if hour is None:
+        hour, minute = _DAY_PART.get(part or "", 9), 0
+    when = dt.datetime.combine(day or now.date(), dt.time(hour, minute))
+    if ambiguous:
+        # "6 baje": the next time the clock shows it, preferring daytime.
+        options = [when.replace(hour=h) for h in sorted({hour % 12, hour % 12 + 12})]
+        future = [o for o in options if o > now and 7 <= o.hour <= 22]
+        when = future[0] if future else when.replace(hour=hour % 12 + (12 if hour % 12 < 7 else 0))
+    if day is None and when <= now:
+        when += dt.timedelta(days=1)
+    return " ".join(out.split()), when.isoformat(), priority, repeat
+
+
+def _normalize_reminder_input(raw_due: str | None) -> str | None:
+    s = str(raw_due or "").strip()
+    if not s:
+        return None
+    if re.fullmatch(r"\d{4}-\d{2}-\d{2}", s):
+        return f"{s}T09:00:00"
+    m = re.fullmatch(r"(\d{4}-\d{2}-\d{2})[ T](1[0-2]|0?[1-9])(?::([0-5]\d))?\s*([ap])\.?m\.?", s, re.IGNORECASE)
+    if m:
+        hour = int(m[2]) % 12 + (12 if m[4].lower() == "p" else 0)
+        return f"{m[1]}T{hour:02d}:{m[3] or '00'}:00"
+    if re.fullmatch(r"\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}", s):
+        return s.replace(" ", "T") + ":00"
+    if re.fullmatch(r"\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}.*", s):
+        return s.replace(" ", "T")
+    rest, when, _, _ = parse_natural(s.replace("@", " "))
+    if when and not rest:
+        return when
+    raise ValueError(f"time not understood: '{s}'. Try 6pm, tomorrow 9am, kal 6 baje, in 2h")
+
+
+def tasks_add(a, cfg):
+    with store_lock():
+        tasks = load_tasks()
+        goals = load_goals()
+        now = utc_now_iso()
+        title, parsed_rem = parse_due_tokens(a.text)
+        parsed_prio = parsed_repeat = None
+        if not parsed_rem:
+            title, parsed_rem, parsed_prio, parsed_repeat = parse_natural(title)
+        rem = _normalize_reminder_input(getattr(a, "due", None)) or (parsed_rem or None)
+        raw_cats = getattr(a, "cat", None) or []
+        cats = normalize_categories(raw_cats if any(str(c).strip() for c in raw_cats) else ["Main tasks"])
+        prio = int(getattr(a, "priority", 4) or 4)
+        if prio < 1 or prio > 4:
+            prio = 4
+        if parsed_prio and prio == 4:
+            prio = parsed_prio
+        goal_id = getattr(a, "goal_id", None) or None
+        goal_title = getattr(a, "goal_title", None) or None
+        if goal_id and not goal_title:
+            g = next((x for x in goals if x["id"] == goal_id), None)
+            if g:
+                goal_title = g["title"]
+        repeat = getattr(a, "repeat", None) or parsed_repeat
+        if repeat not in REPEAT_KINDS or not rem:
+            repeat = None
+        task = normalize_task({
+            "id": uuid.uuid4().hex[:12],
+            "title": title.strip() or a.text.strip(),
+            "description": getattr(a, "desc", None) or None,
+            "imagePaths": list(getattr(a, "image", None) or []),
+            "category": cats[0],
+            "categories": cats,
+            "completed": False,
+            "reminderAt": rem,
+            "createdAt": now,
+            "updatedAt": now,
+            "linkedGoalId": goal_id,
+            "linkedGoalTitle": goal_title,
+            "priority": prio,
+            "contactName": getattr(a, "contact_name", None) or None,
+            "contactPhone": getattr(a, "contact_phone", None) or None,
+            "contactVia": getattr(a, "contact_via", None) or None,
+            "repeat": repeat,
+            "repeatInterval": int(getattr(a, "repeat_interval", 1) or 1),
+            "repeatUntil": _normalize_reminder_input(getattr(a, "repeat_until", None)),
+        })
+        tasks.insert(0, task)
+        save_tasks(tasks)
+        bump_rev("tasks.add")
+    notify_daemon_udp(cfg)
+    return {"id": task["id"], "task": task}
+
+
+def tasks_save(a, cfg):
+    with store_lock():
+        tasks = load_tasks()
+        goals = load_goals()
+        for idx, t in enumerate(tasks):
+            if t["id"] == a.id:
+                updated = dict(t)
+                if a.text is not None:
+                    updated["title"] = a.text.strip() or t["title"]
+                if a.desc is not None:
+                    updated["description"] = a.desc if a.desc != "" else None
+                if a.due is not None:
+                    updated["reminderAt"] = _normalize_reminder_input(a.due)
+                if a.priority is not None:
+                    p = int(a.priority)
+                    updated["priority"] = p if 1 <= p <= 4 else 4
+                if a.cat is not None:
+                    cleaned = [c.strip() for c in a.cat if str(c).strip()]
+                    updated["categories"] = normalize_categories(cleaned)
+                    updated["category"] = updated["categories"][0]
+                if getattr(a, "goal_id", None) is not None:
+                    gid = a.goal_id.strip() or None
+                    updated["linkedGoalId"] = gid
+                    if gid:
+                        g = next((x for x in goals if x["id"] == gid), None)
+                        updated["linkedGoalTitle"] = g["title"] if g else getattr(a, "goal_title", None)
+                    else:
+                        updated["linkedGoalTitle"] = None
+                if getattr(a, "contact_name", None) is not None:
+                    updated["contactName"] = a.contact_name.strip() or None
+                if getattr(a, "contact_phone", None) is not None:
+                    updated["contactPhone"] = a.contact_phone.strip() or None
+                if getattr(a, "contact_via", None) is not None:
+                    via = a.contact_via.strip().lower()
+                    updated["contactVia"] = via if via in CONTACT_VIAS else None
+                if getattr(a, "repeat", None) is not None:
+                    rep = a.repeat.strip().lower()
+                    updated["repeat"] = rep if rep in REPEAT_KINDS else None
+                if getattr(a, "repeat_interval", None) is not None:
+                    updated["repeatInterval"] = max(1, min(365, int(a.repeat_interval)))
+                if getattr(a, "repeat_until", None) is not None:
+                    updated["repeatUntil"] = _normalize_reminder_input(a.repeat_until)
+                if getattr(a, "image", None) is not None:
+                    updated["imagePaths"] = [x for x in a.image if str(x).strip()]
+                updated["updatedAt"] = utc_now_iso()
+                tasks[idx] = normalize_task(updated)
+                save_tasks(tasks)
+                bump_rev("tasks.save")
+                notify_daemon_udp(cfg)
+                return {"ok": True, "task": tasks[idx]}
+    return {"ok": False, "error": "task not found"}
+
+
+def _task_done(a, value: bool, cfg):
+    spawned = None
+    with store_lock():
+        tasks = load_tasks()
+        for idx, t in enumerate(tasks):
+            if t["id"] == a.id:
+                now = utc_now_iso()
+                t["completed"] = value
+                t["done"] = value
+                t["completedAt"] = now if value else None
+                t["updatedAt"] = now
+                tasks[idx] = normalize_task(t)
+                if value and t.get("repeat") and t.get("reminderAt"):
+                    rem_dt = parse_local_dt(t["reminderAt"])
+                    until_dt = parse_local_dt(t.get("repeatUntil"))
+                    if rem_dt:
+                        nxt = next_repeat_datetime(rem_dt, t["repeat"], int(t.get("repeatInterval", 1)), until_dt)
+                        if nxt:
+                            spawned = normalize_task({
+                                **t,
+                                "id": uuid.uuid4().hex[:12],
+                                "completed": False,
+                                "completedAt": None,
+                                "createdAt": now,
+                                "updatedAt": now,
+                                "reminderAt": nxt.isoformat(timespec="seconds"),
+                            })
+                            tasks.insert(0, spawned)
+                save_tasks(tasks)
+                count_task_for_habits(a.id, value)
+                bump_rev("tasks.done" if value else "tasks.undone")
+                notify_daemon_udp(cfg)
+                res = {"ok": True}
+                if spawned:
+                    res["nextOccurrenceId"] = spawned["id"]
+                return res
+    return {"ok": False, "error": "task not found"}
+
+
+def tasks_done(a, cfg):
+    return _task_done(a, True, cfg)
+
+
+def tasks_undone(a, cfg):
+    return _task_done(a, False, cfg)
+
+
+def tasks_rm(a, cfg):
+    with store_lock():
+        tasks = load_tasks()
+        kept = [t for t in tasks if t["id"] != a.id]
+        if len(kept) != len(tasks):
+            save_tasks(kept)
+            record_tombstone("tasks", a.id)
+            bump_rev("tasks.rm")
+            notify_daemon_udp(cfg)
+    return {"ok": True}
+
+
+# -------------------------------------------------------------- habits CLI ---
+
+def _month_day(date_str: str | None = None) -> tuple[str, int, dt.date]:
+    d = dt.date.fromisoformat(date_str) if date_str else dt.date.today()
+    return f"{d.year:04d}-{d.month:02d}", d.day, d
+
+
+def _subtasks_done(bundle: dict[str, Any], hid: int, mk: str, day: int) -> list[str]:
+    return [str(c["sub_task_name"]) for c in bundle["subTaskChecks"]
+            if int(c["habit_id"]) == hid and c["month_key"] == mk and int(c["day"]) == day]
+
+
+def _tasks_counted(bundle: dict[str, Any], hid: int, mk: str, day: int) -> list[str]:
+    """Task ids picked as 'done for this habit' on one day (the phone's overrides)."""
+    return [str(o["task_id"]) for o in bundle["taskOverrides"]
+            if int(o["habit_id"]) == hid and o["month_key"] == mk and int(o["day"]) == day
+            and o.get("overridden_state") in (1, True)]
+
+
+def habit_progress(bundle: dict[str, Any], h: dict[str, Any], mk: str, day: int) -> tuple[int, int, str]:
+    """(done, needed, why it cannot be completed yet). needed == 0: tick freely."""
+    hid = int(h["id"])
+    subs = [str(x) for x in h.get("subTasks") or []]
+    if subs:
+        done = set(_subtasks_done(bundle, hid, mk, day))
+        left = [x for x in subs if x not in done]
+        why = f"Finish the sub-tasks first ({len(subs) - len(left)}/{len(subs)}): {', '.join(left)}" if left else ""
+        return len(subs) - len(left), len(subs), why
+    need = int(h.get("requiredTaskCount") or 0)
+    if need > 0:
+        have = len(_tasks_counted(bundle, hid, mk, day))
+        why = f"Finish the linked tasks first ({have}/{need})" if have < need else ""
+        return have, need, why
+    return 0, 0, ""
+
+
+def _put_check(bundle: dict[str, Any], hid: int, checked: bool, mk: str, day: int, reason: str | None = None) -> None:
+    kept = [c for c in bundle["checks"] if not (int(c["habitId"]) == hid and c["monthKey"] == mk and int(c["day"]) == day)]
+    if checked:
+        kept.append({"habitId": hid, "monthKey": mk, "day": day, "checkedAt": utc_now_iso(), "reason": reason or None})
+    else:
+        record_tombstone("habit_checks", f"{hid}:{mk}:{day}")
+    bundle["checks"] = kept
+
+
+def _sync_parent_check(bundle: dict[str, Any], hid: int, mk: str, day: int) -> bool:
+    """Completes the habit when its last step is done and re-opens it when one is undone."""
+    h = next((d for d in bundle["definitions"] if int(d["id"]) == hid), None)
+    checked = any(int(c["habitId"]) == hid and c["monthKey"] == mk and int(c["day"]) == day for c in bundle["checks"])
+    if h is None:
+        return checked
+    done, need, _why = habit_progress(bundle, h, mk, day)
+    if need and (done >= need) != checked:
+        checked = not checked
+        _put_check(bundle, hid, checked, mk, day)
+    return checked
+
+
+def _put_task_count(bundle: dict[str, Any], hid: int, task_id: str, counted: bool, mk: str, day: int) -> None:
+    same = lambda o: (int(o["habit_id"]) == hid and o["task_id"] == task_id and o["month_key"] == mk and int(o["day"]) == day)
+    old = next((o for o in bundle["taskOverrides"] if same(o)), None)
+    kept = [o for o in bundle["taskOverrides"] if not same(o)]
+    if counted:
+        now = utc_now_iso()
+        kept.append({"habit_id": hid, "task_id": task_id, "month_key": mk, "day": day, "overridden_state": 1,
+                     "created_at": (old or {}).get("created_at") or now, "updated_at": now})
+    elif old is not None:
+        record_tombstone("habit_task_overrides", f"{hid}:{task_id}:{mk}:{day}")
+    bundle["taskOverrides"] = kept
+
+
+def _habit_is_paused(pauses: list[dict[str, Any]], habit_id: int, d: dt.date) -> bool:
+    ds = d.isoformat()
+    for p in pauses:
+        if int(p.get("habit_id", -1)) == habit_id:
+            if str(p.get("start_date", "")) <= ds <= str(p.get("end_date", "")):
+                return True
+    return False
+
+
+def _habit_streak(hdef: dict[str, Any], checks_set: set[tuple[int, str, int]], pauses: list[dict[str, Any]]) -> int:
+    hid = int(hdef["id"])
+    streak = 0
+    cur = dt.date.today()
+    for i in range(365):
+        d = cur - dt.timedelta(days=i)
+        mk = f"{d.year:04d}-{d.month:02d}"
+        checked = (hid, mk, d.day) in checks_set
+        if checked:
+            streak += 1
+        elif i == 0:
+            # Today not checked yet doesn't break yesterday's streak
+            continue
+        elif _habit_is_paused(pauses, hid, d):
+            continue
+        else:
+            break
+    return streak
+
+
+def _habit_allowed_today(hdef: dict[str, Any], d: dt.date) -> bool:
+    if hdef.get("frequencyType") in ("weekly", "monthly", "quarterly", "yearly"):
+        return True
+    md = hdef.get("allowedMonthDays")
+    if md:
+        next_m = dt.date(d.year + (1 if d.month == 12 else 0), 1 if d.month == 12 else d.month + 1, 1)
+        last_day = (next_m - dt.timedelta(days=1)).day
+        return any(day == d.day or (day > last_day and d.day == last_day) for day in md)
+    wd = hdef.get("allowedWeekdays")
+    if wd:
+        return d.isoweekday() in wd
+    return True
+
+
+def habits_list(a, _cfg):
+    with store_lock(shared=True):
+        bundle = load_habits_bundle()
+        task_by_id = {t["id"]: t for t in load_tasks()}
+    mk, day, today = _month_day(getattr(a, "date", None))
+    include_deleted = bool(getattr(a, "include_deleted", False))
+    checks = bundle["checks"]
+    pauses = bundle["pauses"]
+    sub_checks = bundle["subTaskChecks"]
+    focus = bundle["focusProgress"]
+
+    checks_set = {(int(c["habitId"]), str(c["monthKey"]), int(c["day"])) for c in checks}
+    check_map = {(int(c["habitId"]), str(c["monthKey"]), int(c["day"])): c for c in checks}
+    sub_map: dict[int, list[str]] = {}
+    for sc in sub_checks:
+        if str(sc.get("month_key")) == mk and int(sc.get("day", 0)) == day:
+            sub_map.setdefault(int(sc["habit_id"]), []).append(str(sc["sub_task_name"]))
+    focus_map: dict[int, int] = {}
+    for fp in focus:
+        if str(fp.get("month_key")) == mk and int(fp.get("day", 0)) == day:
+            focus_map[int(fp["habit_id"])] = int(fp.get("elapsed_seconds", 0))
+
+    out = []
+    for h in bundle["definitions"]:
+        if not include_deleted and h.get("deletedAt"):
+            continue
+        hid = int(h["id"])
+        chk = check_map.get((hid, mk, day))
+        counted = _tasks_counted(bundle, hid, mk, day)
+        done, need, why = habit_progress(bundle, h, mk, day)
+        linked = list(dict.fromkeys(list(h.get("linkedTaskIds") or []) + counted))
+        out.append({
+            **h,
+            "checkedToday": chk is not None,
+            "todayReason": chk.get("reason") if chk else None,
+            "pausedToday": _habit_is_paused(pauses, hid, today),
+            "dueToday": _habit_allowed_today(h, today),
+            "streak": _habit_streak(h, checks_set, pauses),
+            "checkedSubTasksToday": sub_map.get(hid, []),
+            "linkedTasksToday": [{"id": i, "title": task_by_id[i]["title"], "counted": i in counted}
+                                 for i in linked if i in task_by_id],
+            "stepsDone": done,
+            "stepsNeeded": need,
+            "blocker": "" if chk else why,
+            "focusSecondsToday": focus_map.get(hid, 0),
+        })
+    return out
+
+
+_SUBTASK_TIME = re.compile(r"^(.*\S)\s+@?(\d{1,2}(?::\d{2})?\s*(?:am|pm)|\d{1,2}:\d{2})$", re.IGNORECASE)
+
+
+def parse_subtasks(values: list[str]) -> tuple[list[str] | None, dict[str, str] | None]:
+    """'Fajr 5:30am' -> sub-task 'Fajr' with a 05:30 reminder (the phone's format)."""
+    names: list[str] = []
+    reminders: dict[str, str] = {}
+    for value in values or []:
+        text = str(value).strip()
+        if not text:
+            continue
+        m = _SUBTASK_TIME.match(text)
+        if m:
+            when = parse_local_dt(_normalize_reminder_input(m.group(2)))
+            text = m.group(1)
+            reminders[text] = f"{when:%H:%M}"
+        names.append(text)
+    return names or None, reminders or None
+
+
+def habits_add(a, cfg):
+    with store_lock():
+        bundle = load_habits_bundle()
+        defs = bundle["definitions"]
+        used_ids = {int(h["id"]) for h in defs}
+        # Random so phone and desktop do not pick the same id while offline.
+        # Must stay below 10,000 (the phone's notification id range).
+        hid = secrets.choice([i for i in range(5000, 10000) if i not in used_ids])
+        now = utc_now_iso()
+        weekdays = [int(x) for x in a.weekdays.split(",") if x.strip().isdigit()] if getattr(a, "weekdays", None) else None
+        monthdays = [int(x) for x in a.monthdays.split(",") if x.strip().isdigit()] if getattr(a, "monthdays", None) else None
+        subtasks, sub_reminders = parse_subtasks(getattr(a, "subtask", None))
+        linked = [x.strip() for x in (getattr(a, "linked_task", None) or []) if x.strip()] or None
+        hdef = normalize_habit_def({
+            "id": hid,
+            "name": a.name,
+            "score": int(getattr(a, "score", 1) or 1),
+            "createdAt": now,
+            "updatedAt": now,
+            "allowedWeekdays": weekdays,
+            "allowedMonthDays": monthdays,
+            "reminderAt": _normalize_reminder_input(getattr(a, "reminder", None)),
+            "linkedTaskIds": linked,
+            "requiredTaskCount": getattr(a, "req_tasks", None),
+            "subTasks": subtasks,
+            "subTaskReminders": sub_reminders,
+            "frequencyType": getattr(a, "freq", "daily") or "daily",
+            "habitType": getattr(a, "type", None) or "standard",
+            "focusTargetMinutes": getattr(a, "focus_min", None),
+        })
+        defs.append(hdef)
+        save_habits_bundle(bundle)
+        bump_rev("habits.add")
+    notify_daemon_udp(cfg)
+    return {"id": hdef["id"], "habit": hdef}
+
+
+def habits_save(a, cfg):
+    hid = int(a.id)
+    with store_lock():
+        bundle = load_habits_bundle()
+        for idx, h in enumerate(bundle["definitions"]):
+            if int(h["id"]) == hid:
+                upd = dict(h)
+                if a.name is not None:
+                    upd["name"] = a.name
+                if a.score is not None:
+                    upd["score"] = int(a.score)
+                if a.freq is not None:
+                    upd["frequencyType"] = a.freq
+                if a.weekdays is not None:
+                    upd["allowedWeekdays"] = [int(x) for x in a.weekdays.split(",") if x.strip().isdigit()] or None
+                if a.monthdays is not None:
+                    upd["allowedMonthDays"] = [int(x) for x in a.monthdays.split(",") if x.strip().isdigit()] or None
+                if a.reminder is not None:
+                    upd["reminderAt"] = _normalize_reminder_input(a.reminder)
+                if a.type is not None:
+                    upd["habitType"] = a.type
+                if a.focus_min is not None:
+                    upd["focusTargetMinutes"] = int(a.focus_min)
+                if a.subtask is not None:
+                    upd["subTasks"], upd["subTaskReminders"] = parse_subtasks(a.subtask)
+                if a.linked_task is not None:
+                    upd["linkedTaskIds"] = [x.strip() for x in a.linked_task if x.strip()] or None
+                if a.req_tasks is not None:
+                    upd["requiredTaskCount"] = int(a.req_tasks)
+                upd["updatedAt"] = utc_now_iso()
+                bundle["definitions"][idx] = normalize_habit_def(upd)
+                save_habits_bundle(bundle)
+                bump_rev("habits.save")
+                notify_daemon_udp(cfg)
+                return {"ok": True, "habit": bundle["definitions"][idx]}
+    return {"ok": False, "error": "habit not found"}
+
+
+def habits_rm(a, cfg):
+    hid = int(a.id)
+    with store_lock():
+        bundle = load_habits_bundle()
+        for h in bundle["definitions"]:
+            if int(h["id"]) == hid:
+                now = utc_now_iso()
+                h["deletedAt"] = now
+                h["updatedAt"] = now
+                save_habits_bundle(bundle)
+                record_tombstone("habits", str(hid))
+                bump_rev("habits.rm")
+                notify_daemon_udp(cfg)
+                return {"ok": True}
+    return {"ok": False, "error": "habit not found"}
+
+
+def _set_habit_check(hid: int, checked: bool, date_str: str | None, reason: str | None, cfg):
+    mk, day, _ = _month_day(date_str)
+    with store_lock():
+        bundle = load_habits_bundle()
+        h = next((d for d in bundle["definitions"] if int(d["id"]) == hid), None)
+        if h is None:
+            raise ValueError("habit not found")
+        if checked:
+            why = habit_progress(bundle, h, mk, day)[2]
+            if why:
+                raise ValueError(why)
+        _put_check(bundle, hid, checked, mk, day, reason)
+        save_habits_bundle(bundle)
+        bump_rev("habits.check" if checked else "habits.uncheck")
+    notify_daemon_udp(cfg)
+    return {"ok": True, "checked": checked, "monthKey": mk, "day": day}
+
+
+def habits_check(a, cfg):
+    return _set_habit_check(int(a.id), True, getattr(a, "date", None), getattr(a, "reason", None), cfg)
+
+
+def habits_uncheck(a, cfg):
+    return _set_habit_check(int(a.id), False, getattr(a, "date", None), None, cfg)
+
+
+def habits_toggle(a, cfg):
+    hid = int(a.id)
+    mk, day, _ = _month_day(getattr(a, "date", None))
+    with store_lock(shared=True):
+        bundle = load_habits_bundle()
+        is_checked = any(int(c["habitId"]) == hid and c["monthKey"] == mk and int(c["day"]) == day for c in bundle["checks"])
+    return _set_habit_check(hid, not is_checked, getattr(a, "date", None), getattr(a, "reason", None), cfg)
+
+
+def habits_subtask(a, cfg):
+    hid = int(a.id)
+    mk, day, _ = _month_day(getattr(a, "date", None))
+    name = a.subtask
+    key = f"{hid}:{name}:{mk}:{day}"
+    with store_lock():
+        bundle = load_habits_bundle()
+        sc = bundle["subTaskChecks"]
+        kept = [x for x in sc if not (int(x["habit_id"]) == hid and x["sub_task_name"] == name and x["month_key"] == mk and int(x["day"]) == day)]
+        if len(kept) == len(sc):
+            kept.append({
+                "habit_id": hid,
+                "sub_task_name": name,
+                "month_key": mk,
+                "day": day,
+                "checked_at": utc_now_iso(),
+            })
+            checked = True
+        else:
+            record_tombstone("habit_sub_checks", key)
+            checked = False
+        bundle["subTaskChecks"] = kept
+        habit_checked = _sync_parent_check(bundle, hid, mk, day)
+        save_habits_bundle(bundle)
+        bump_rev("habits.subtask")
+    notify_daemon_udp(cfg)
+    return {"ok": True, "checked": checked, "habitChecked": habit_checked}
+
+
+def habits_task(a, cfg):
+    """Pick / unpick a finished task for a habit (the phone's task selector)."""
+    hid = int(a.id)
+    mk, day, _ = _month_day(getattr(a, "date", None))
+    with store_lock():
+        bundle = load_habits_bundle()
+        if not any(int(d["id"]) == hid for d in bundle["definitions"]):
+            raise ValueError("habit not found")
+        counted = a.task_id not in _tasks_counted(bundle, hid, mk, day)
+        if counted and not any(t["id"] == a.task_id for t in load_tasks()):
+            raise ValueError("task not found")
+        _put_task_count(bundle, hid, a.task_id, counted, mk, day)
+        habit_checked = _sync_parent_check(bundle, hid, mk, day)
+        save_habits_bundle(bundle)
+        bump_rev("habits.task")
+    notify_daemon_udp(cfg)
+    return {"ok": True, "counted": counted, "habitChecked": habit_checked}
+
+
+def count_task_for_habits(task_id: str, done: bool) -> None:
+    """Completing a linked task counts it for today's habit; undoing removes it."""
+    mk, day, _ = _month_day(None)
+    bundle = load_habits_bundle()
+    changed = False
+    for h in bundle["definitions"]:
+        hid = int(h["id"])
+        if h.get("deletedAt") or task_id not in (h.get("linkedTaskIds") or []):
+            continue
+        if (task_id in _tasks_counted(bundle, hid, mk, day)) != done:
+            _put_task_count(bundle, hid, task_id, done, mk, day)
+            _sync_parent_check(bundle, hid, mk, day)
+            changed = True
+    if changed:
+        save_habits_bundle(bundle)
+
+
+def habits_focus(a, cfg):
+    hid = int(a.id)
+    mk, day, _ = _month_day(getattr(a, "date", None))
+    secs = max(0, int(a.seconds))
+    with store_lock():
+        bundle = load_habits_bundle()
+        fp = bundle["focusProgress"]
+        found = False
+        for row in fp:
+            if int(row["habit_id"]) == hid and row["month_key"] == mk and int(row["day"]) == day:
+                row["elapsed_seconds"] = max(int(row.get("elapsed_seconds", 0)), secs)
+                row["updated_at"] = utc_now_iso()
+                found = True
+                break
+        if not found:
+            fp.append({
+                "habit_id": hid,
+                "month_key": mk,
+                "day": day,
+                "elapsed_seconds": secs,
+                "updated_at": utc_now_iso(),
+            })
+        save_habits_bundle(bundle)
+        bump_rev("habits.focus")
+    notify_daemon_udp(cfg)
+    return {"ok": True, "seconds": secs}
+
+
+def habits_pause(a, cfg):
+    hid = int(a.id)
+    start = a.start or dt.date.today().isoformat()
+    end = a.end or start
+    with store_lock():
+        bundle = load_habits_bundle()
+        bundle["pauses"].append({
+            "habit_id": hid,
+            "start_date": start,
+            "end_date": end,
+            "reason": getattr(a, "reason", None) or "Paused",
+            "created_at": utc_now_iso(),
+        })
+        save_habits_bundle(bundle)
+        bump_rev("habits.pause")
+    notify_daemon_udp(cfg)
+    return {"ok": True}
+
+
+def habits_resume(a, cfg):
+    hid = int(a.id)
+    today = dt.date.today().isoformat()
+    with store_lock():
+        bundle = load_habits_bundle()
+        kept = []
+        for p in bundle["pauses"]:
+            if int(p["habit_id"]) == hid and str(p["start_date"]) <= today <= str(p["end_date"]):
+                record_tombstone("habit_pauses", f"{hid}:{p['start_date']}:{p['end_date']}")
+            else:
+                kept.append(p)
+        bundle["pauses"] = kept
+        save_habits_bundle(bundle)
+        bump_rev("habits.resume")
+    notify_daemon_udp(cfg)
+    return {"ok": True}
+
+
+def habits_heatmap(a, _cfg):
+    days = max(7, min(365, int(getattr(a, "days", 91) or 91)))
+    with store_lock(shared=True):
+        bundle = load_habits_bundle()
+    active_defs = [h for h in bundle["definitions"] if not h.get("deletedAt")]
+    total_habits = max(1, len(active_defs))
+    score_by_id = {int(h["id"]): int(h.get("score", 1)) for h in bundle["definitions"]}
+
+    checks_by_date: dict[str, list[dict[str, Any]]] = {}
+    for c in bundle["checks"]:
+        dstr = f"{c['monthKey']}-{int(c['day']):02d}"
+        checks_by_date.setdefault(dstr, []).append(c)
+
+    focus_by_date: dict[str, int] = {}
+    for f in bundle["focusProgress"]:
+        dstr = f"{f['month_key']}-{int(f['day']):02d}"
+        focus_by_date[dstr] = focus_by_date.get(dstr, 0) + int(f.get("elapsed_seconds", 0))
+
+    today = dt.date.today()
+    cells = []
+    total_checks = 0
+    total_focus_sec = 0
+    for offset in range(days - 1, -1, -1):
+        d = today - dt.timedelta(days=offset)
+        ds = d.isoformat()
+        day_checks = checks_by_date.get(ds, [])
+        cnt = len(day_checks)
+        pts = sum(score_by_id.get(int(c["habitId"]), 1) for c in day_checks)
+        fsec = focus_by_date.get(ds, 0)
+        total_checks += cnt
+        total_focus_sec += fsec
+        ratio = min(1.0, cnt / total_habits) if active_defs else 0.0
+        level = 0 if cnt == 0 else (1 if ratio <= 0.25 else (2 if ratio <= 0.5 else (3 if ratio <= 0.75 else 4)))
+        cells.append({
+            "date": ds,
+            "weekday": d.isoweekday(),
+            "label": d.strftime("%a %b %d"),
+            "count": cnt,
+            "points": pts,
+            "focusSeconds": fsec,
+            "level": level,
+            "isToday": offset == 0,
+        })
+
+    return {
+        "totalHabits": len(active_defs),
+        "totalChecks": total_checks,
+        "totalFocusSeconds": total_focus_sec,
+        "cells": cells,
+        "last7Days": list(reversed(cells[-7:])),
+    }
+
+
+def habits_dailynote(a, cfg):
+    mk, day, _ = _month_day(getattr(a, "date", None))
+    with store_lock():
+        bundle = load_habits_bundle()
+        dns = bundle["dailyNotes"]
+        now = utc_now_iso()
+        found = False
+        for dn in dns:
+            if dn["monthKey"] == mk and int(dn["day"]) == day:
+                dn["note"] = a.text
+                dn["updatedAt"] = now
+                found = True
+                break
+        if not found:
+            dns.append({
+                "monthKey": mk,
+                "day": day,
+                "note": a.text,
+                "createdAt": now,
+                "updatedAt": now,
+            })
+        save_habits_bundle(bundle)
+        bump_rev("habits.dailynote")
+    notify_daemon_udp(cfg)
+    return {"ok": True}
+
+
+# --------------------------------------------------------------- goals CLI ---
+
+def goals_list(a, _cfg):
+    with store_lock(shared=True):
+        goals = load_goals()
+        tasks = load_tasks()
+    flt = (getattr(a, "filter", "all") or "all").lower()
+    out = []
+    for g in goals:
+        linked_tasks = [t for t in tasks if t.get("linkedGoalId") == g["id"]]
+        if linked_tasks:
+            done_cnt = sum(1 for t in linked_tasks if t.get("completed"))
+            effective_prog = done_cnt / len(linked_tasks)
+        else:
+            effective_prog = float(g.get("progress", 0.0))
+        dl = parse_local_dt(g.get("deadline"))
+        is_overdue = bool(dl and dl.date() < dt.date.today() and effective_prog < 1.0)
+        eff_status = "completed" if effective_prog >= 1.0 else ("overdue" if is_overdue else "active")
+        item = {
+            **g,
+            "effectiveProgress": round(effective_prog, 4),
+            "effectiveStatus": eff_status,
+            "linkedTaskCount": len(linked_tasks),
+            "linkedTaskDoneCount": sum(1 for t in linked_tasks if t.get("completed")),
+            "linkedTasks": [{"id": t["id"], "title": t["title"], "completed": bool(t.get("completed"))} for t in linked_tasks],
+        }
+        if flt != "all" and eff_status != flt:
+            continue
+        out.append(item)
+    out.sort(key=lambda x: (0 if x["effectiveStatus"] == "active" else 1, str(x.get("deadline") or "")))
+    return out
+
+
+def _set_goal_tasks(goal: dict[str, Any], wanted: list[str] | None, new_titles: list[str] | None) -> None:
+    """Link exactly `wanted` (None: leave as is) and create `new_titles` under the goal."""
+    tasks = load_tasks()
+    now = utc_now_iso()
+    changed = False
+    for idx, t in enumerate(tasks):
+        mine = t.get("linkedGoalId") == goal["id"]
+        should = mine if wanted is None else t["id"] in wanted
+        if should != mine or (should and t.get("linkedGoalTitle") != goal["title"]):
+            tasks[idx] = normalize_task({**t, "linkedGoalId": goal["id"] if should else None,
+                                         "linkedGoalTitle": goal["title"] if should else None, "updatedAt": now})
+            changed = True
+    for title in reversed([x.strip() for x in new_titles or [] if x.strip()]):
+        tasks.insert(0, normalize_task({
+            "id": uuid.uuid4().hex[:12], "title": title, "createdAt": now, "updatedAt": now,
+            "linkedGoalId": goal["id"], "linkedGoalTitle": goal["title"], "categories": ["Main tasks"]}))
+        changed = True
+    if changed:
+        save_tasks(tasks)
+
+
+def goals_add(a, cfg):
+    with store_lock():
+        goals = load_goals()
+        now = utc_now_iso()
+        deadline = _normalize_reminder_input(getattr(a, "deadline", None)) or (dt.datetime.now() + dt.timedelta(days=30)).isoformat(timespec="seconds")
+        prog = max(0.0, min(1.0, float(getattr(a, "progress", 0.0) or 0.0)))
+        color_hex, color_val = normalize_color_pair(getattr(a, "color", ""), getattr(a, "color_value", None))
+        goal = normalize_goal({
+            "id": uuid.uuid4().hex[:12],
+            "title": a.title,
+            "description": getattr(a, "desc", "") or "",
+            "progress": prog,
+            "deadline": deadline,
+            "createdAt": now,
+            "updatedAt": now,
+            "category": getattr(a, "category", "Personal") or "Personal",
+            "color": color_hex,
+            "colorValue": color_val,
+            "linkedNoteIds": list(getattr(a, "note_id", None) or []),
+        })
+        goals.insert(0, goal)
+        save_goals(goals)
+        _set_goal_tasks(goal, getattr(a, "task", None), getattr(a, "new_task", None))
+        bump_rev("goals.add")
+    notify_daemon_udp(cfg)
+    return {"id": goal["id"], "goal": goal}
+
+
+def goals_save(a, cfg):
+    with store_lock():
+        goals = load_goals()
+        for idx, g in enumerate(goals):
+            if g["id"] == a.id:
+                upd = dict(g)
+                if a.title is not None:
+                    upd["title"] = a.title
+                if a.desc is not None:
+                    upd["description"] = a.desc
+                if a.deadline is not None:
+                    upd["deadline"] = _normalize_reminder_input(a.deadline) or upd["deadline"]
+                if a.progress is not None:
+                    upd["progress"] = max(0.0, min(1.0, float(a.progress)))
+                if a.category is not None:
+                    upd["category"] = a.category or "Personal"
+                if a.status is not None and a.status in GOAL_STATUSES:
+                    upd["status"] = a.status
+                if getattr(a, "color", None) is not None or getattr(a, "color_value", None) is not None:
+                    hx, val = normalize_color_pair(getattr(a, "color", None), getattr(a, "color_value", None))
+                    upd["color"] = hx
+                    upd["colorValue"] = val
+                if getattr(a, "note_id", None) is not None:
+                    upd["linkedNoteIds"] = [x.strip() for x in a.note_id if x.strip()]
+                upd["updatedAt"] = utc_now_iso()
+                goals[idx] = normalize_goal(upd)
+                save_goals(goals)
+                wanted = getattr(a, "task", None)
+                _set_goal_tasks(goals[idx], None if wanted is None else [x for x in wanted if x],
+                                getattr(a, "new_task", None))
+                bump_rev("goals.save")
+                notify_daemon_udp(cfg)
+                return {"ok": True, "goal": goals[idx]}
+    return {"ok": False, "error": "goal not found"}
+
+
+def goals_progress(a, cfg):
+    with store_lock():
+        goals = load_goals()
+        if any(t.get("linkedGoalId") == a.id for t in load_tasks()):
+            raise ValueError("Progress follows the linked tasks: tick them to move this goal")
+        for idx, g in enumerate(goals):
+            if g["id"] == a.id:
+                g["progress"] = max(0.0, min(1.0, float(a.value)))
+                g["status"] = "completed" if g["progress"] >= 1.0 else "active"
+                g["updatedAt"] = utc_now_iso()
+                goals[idx] = normalize_goal(g)
+                save_goals(goals)
+                bump_rev("goals.progress")
+                notify_daemon_udp(cfg)
+                return {"ok": True, "progress": goals[idx]["progress"], "status": goals[idx]["status"]}
+    return {"ok": False, "error": "goal not found"}
+
+
+def goals_rm(a, cfg):
+    with store_lock():
+        goals = load_goals()
+        kept = [g for g in goals if g["id"] != a.id]
+        if len(kept) != len(goals):
+            save_goals(kept)
+            _set_goal_tasks({"id": a.id, "title": ""}, [], None)
+            record_tombstone("goals", a.id)
+            bump_rev("goals.rm")
+            notify_daemon_udp(cfg)
+    return {"ok": True}
+
+
+# --------------------------------------------------------------- media CLI ---
+
+AUDIO_EXT = {".wav", ".mp3", ".ogg", ".m4a", ".flac", ".opus", ".webm"}
+
+
+def media_add(a, cfg):
+    src = Path(a.file).expanduser()
+    if not src.is_file():
+        return {"ok": False, "error": f"not a file: {src}"}
+    MEDIA.mkdir(parents=True, exist_ok=True)
+    digest = hashlib.sha256(src.read_bytes()).hexdigest()[:12]
+    name = f"{digest}{src.suffix.lower()}"
+    dst = MEDIA / name
+    if not dst.exists():
+        shutil.copy2(src, dst)
+    kind = a.kind or ("audio" if src.suffix.lower() in AUDIO_EXT else "image")
+    label = src.stem.replace("[", "(").replace("]", ")")
+    if kind == "audio":
+        markdown = f"[\U0001F3A7 {label}](file://{dst})"
+    else:
+        markdown = f"![{label}](file://{dst})"
+    bump_rev("media.add")
+    notify_daemon_udp(cfg)
+    return {"ok": True, "path": str(dst), "markdown": markdown, "kind": kind, "name": name}
+
+
+def media_list(_a, _cfg):
+    MEDIA.mkdir(parents=True, exist_ok=True)
+    return [
+        {"name": f.name, "path": str(f), "kind": "audio" if f.suffix.lower() in AUDIO_EXT else "image"}
+        for f in sorted(MEDIA.iterdir())
+        if f.is_file()
+    ]
+
+
+# ------------------------------------------------------- sync merge engine ---
+
+def _to_portable_media_content(text: str) -> str:
+    prefix = f"file://{MEDIA}/"
+    return text.replace(prefix, "quibbit-media://")
+
+
+def _to_local_media_content(text: str) -> str:
+    return text.replace("quibbit-media://", f"file://{MEDIA}/")
+
+
+def _extract_media_names(text: str) -> set[str]:
+    names: set[str] = set()
+    for m in re.findall(r"(?:quibbit-media://|file://[^)\s]+/media/)([A-Za-z0-9._-]+)", text or ""):
+        names.add(m)
+    return names
+
+
+def three_way_line_merge(base: str, mine: str, theirs: str) -> str:
+    """Line-based 3-way merge matching Quibbit's LineMerge logic."""
+    if mine == theirs:
+        return mine
+    if mine == base:
+        return theirs
+    if theirs == base:
+        return mine
+    b_lines = base.splitlines()
+    m_lines = mine.splitlines()
+    t_lines = theirs.splitlines()
+    if len(b_lines) == 0:
+        return mine + "\n\n---\n\n" + theirs
+    out: list[str] = []
+    max_len = max(len(b_lines), len(m_lines), len(t_lines))
+    for i in range(max_len):
+        b = b_lines[i] if i < len(b_lines) else None
+        m = m_lines[i] if i < len(m_lines) else None
+        t = t_lines[i] if i < len(t_lines) else None
+        if m == t:
+            if m is not None:
+                out.append(m)
+        elif m == b:
+            if t is not None:
+                out.append(t)
+        elif t == b:
+            if m is not None:
+                out.append(m)
+        else:
+            out.append("<<<<<<< Desktop")
+            if m is not None:
+                out.append(m)
+            out.append("=======")
+            if t is not None:
+                out.append(t)
+            out.append(">>>>>>> Phone")
+    return "\n".join(out)
+
+
+def export_sync_snapshot() -> dict[str, Any]:
+    with store_lock(shared=True):
+        meta = get_meta()
+        notes = []
+        for n in load_notes():
+            nc = dict(n)
+            nc["content"] = _to_portable_media_content(nc.get("content", ""))
+            notes.append(nc)
+        tasks = []
+        for t in load_tasks():
+            tc = dict(t)
+            tc["imagePaths"] = [
+                f"quibbit-media://{Path(p).name}" if str(p).startswith(str(MEDIA)) else p
+                for p in (tc.get("imagePaths") or [])
+            ]
+            tasks.append(tc)
+        habits = load_habits_bundle()
+        goals = load_goals()
+        tombstones = load_tombstones()
+    media_files = [f.name for f in sorted(MEDIA.iterdir()) if f.is_file()] if MEDIA.exists() else []
+    return {
+        "schemaVersion": 2,
+        "deviceId": meta["deviceId"],
+        "deviceName": meta["deviceName"],
+        "rev": meta["rev"],
+        "exportedAt": utc_now_iso(),
+        "notes": notes,
+        "tasks": tasks,
+        "habits": habits,
+        "goals": goals,
+        "tombstones": tombstones,
+        "mediaFiles": media_files,
+    }
+
+
+def _merge_collection_by_id(
+    collection: str,
+    local_items: list[dict[str, Any]],
+    remote_items: list[dict[str, Any]],
+    tombstones: dict[str, str],
+    normalizer,
+    base_map: dict[str, str] | None = None,
+) -> tuple[list[dict[str, Any]], bool]:
+    local_map = {str(x["id"]): x for x in local_items if x.get("id")}
+    remote_map = {str(x["id"]): normalizer(x) for x in remote_items if x.get("id")}
+    all_ids = set(local_map.keys()) | set(remote_map.keys())
+    merged: list[dict[str, Any]] = []
+    changed = False
+
+    for item_id in all_ids:
+        tomb_ts = tombstones.get(f"{collection}:{item_id}")
+        l_item = local_map.get(item_id)
+        r_item = remote_map.get(item_id)
+
+        if l_item and not r_item:
+            if tomb_ts and ts_ms(tomb_ts) >= ts_ms(l_item.get("updatedAt")):
+                changed = True
+                continue
+            merged.append(l_item)
+        elif r_item and not l_item:
+            if tomb_ts and ts_ms(tomb_ts) >= ts_ms(r_item.get("updatedAt")):
+                continue
+            merged.append(r_item)
+            changed = True
+        elif l_item and r_item:
+            l_ms = ts_ms(l_item.get("updatedAt"))
+            r_ms = ts_ms(r_item.get("updatedAt"))
+            if tomb_ts and ts_ms(tomb_ts) > max(l_ms, r_ms):
+                changed = True
+                continue
+            if collection == "notes" and base_map is not None:
+                base_content = base_map.get(item_id)
+                l_content = l_item.get("content", "")
+                r_content = r_item.get("content", "")
+                if base_content is not None and l_content != r_content and l_content != base_content and r_content != base_content:
+                    winner = dict(r_item if r_ms > l_ms else l_item)
+                    winner["content"] = three_way_line_merge(base_content, l_content, r_content)
+                    winner["updatedAt"] = utc_now_iso()
+                    merged.append(normalizer(winner))
+                    changed = True
+                    continue
+            if r_ms > l_ms:
+                merged.append(r_item)
+                if r_item != l_item:
+                    changed = True
+            else:
+                merged.append(l_item)
+    return merged, changed
+
+
+def merge_remote_snapshot(remote: dict[str, Any]) -> dict[str, Any]:
+    """Merge a remote device's full snapshot deterministically into local storage."""
+    needed_media: set[str] = set()
+    changed = False
+
+    with store_lock():
+        local_tomb = load_tombstones()
+        remote_tomb = remote.get("tombstones") if isinstance(remote.get("tombstones"), dict) else {}
+        merged_tomb = dict(local_tomb)
+        for k, v in remote_tomb.items():
+            if k not in merged_tomb or ts_ms(v) > ts_ms(merged_tomb[k]):
+                merged_tomb[k] = str(v)
+                changed = True
+
+        # Load 3-way merge base for notes
+        base_notes_raw = _read_json("base_notes", {})
+        base_map = base_notes_raw if isinstance(base_notes_raw, dict) else {}
+
+        # 1. Notes
+        local_notes = load_notes()
+        remote_notes_raw = []
+        for rn in remote.get("notes", []) if isinstance(remote.get("notes"), list) else []:
+            if isinstance(rn, dict):
+                rnc = dict(rn)
+                rnc["content"] = _to_local_media_content(str(rnc.get("content", "")))
+                remote_notes_raw.append(rnc)
+        merged_notes, n_changed = _merge_collection_by_id(
+            "notes", local_notes, remote_notes_raw, merged_tomb, normalize_note, base_map=base_map
+        )
+        if n_changed:
+            save_notes(merged_notes)
+            changed = True
+        # Update base snapshot for future 3-way merges
+        new_base = {n["id"]: n.get("content", "") for n in merged_notes}
+        if new_base != base_map:
+            _write_json("base_notes", new_base)
+
+        # 2. Tasks
+        local_tasks = load_tasks()
+        remote_tasks_raw = []
+        for rt in remote.get("tasks", []) if isinstance(remote.get("tasks"), list) else []:
+            if isinstance(rt, dict):
+                rtc = dict(rt)
+                rtc["imagePaths"] = [
+                    str(MEDIA / p.split("quibbit-media://", 1)[1])
+                    if str(p).startswith("quibbit-media://") else p
+                    for p in (rtc.get("imagePaths") or [])
+                ]
+                remote_tasks_raw.append(rtc)
+        merged_tasks, t_changed = _merge_collection_by_id(
+            "tasks", local_tasks, remote_tasks_raw, merged_tomb, normalize_task
+        )
+        if t_changed:
+            save_tasks(merged_tasks)
+            changed = True
+
+        # 3. Goals
+        local_goals = load_goals()
+        remote_goals = [g for g in remote.get("goals", []) if isinstance(g, dict)]
+        merged_goals, g_changed = _merge_collection_by_id(
+            "goals", local_goals, remote_goals, merged_tomb, normalize_goal
+        )
+        if g_changed:
+            save_goals(merged_goals)
+            changed = True
+
+        # 4. Habits bundle
+        l_hab = load_habits_bundle()
+        r_hab = remote.get("habits") if isinstance(remote.get("habits"), dict) else {}
+        merged_defs, h_changed = _merge_collection_by_id(
+            "habits", l_hab["definitions"],
+            [h for h in r_hab.get("definitions", []) if isinstance(h, dict)],
+            merged_tomb, normalize_habit_def,
+        )
+
+        # Checks (key: habitId:monthKey:day)
+        chk_map: dict[str, dict[str, Any]] = {}
+        for c in l_hab["checks"] + [x for x in r_hab.get("checks", []) if isinstance(x, dict)]:
+            k = f"{int(c['habitId'])}:{c['monthKey']}:{int(c['day'])}"
+            tomb_ts = merged_tomb.get(f"habit_checks:{k}")
+            c_ts = ts_ms(c.get("checkedAt"))
+            if tomb_ts and ts_ms(tomb_ts) >= c_ts:
+                continue
+            if k not in chk_map or c_ts > ts_ms(chk_map[k].get("checkedAt")):
+                chk_map[k] = c
+        merged_checks = list(chk_map.values())
+
+        # Subtask checks
+        sub_map: dict[str, dict[str, Any]] = {}
+        for sc in l_hab["subTaskChecks"] + [x for x in r_hab.get("subTaskChecks", []) if isinstance(x, dict)]:
+            k = f"{int(sc['habit_id'])}:{sc['sub_task_name']}:{sc['month_key']}:{int(sc['day'])}"
+            tomb_ts = merged_tomb.get(f"habit_sub_checks:{k}")
+            s_ts = ts_ms(sc.get("checked_at"))
+            if tomb_ts and ts_ms(tomb_ts) >= s_ts:
+                continue
+            if k not in sub_map or s_ts > ts_ms(sub_map[k].get("checked_at")):
+                sub_map[k] = sc
+        merged_sub_checks = list(sub_map.values())
+
+        # Picked tasks (key: habitId:taskId:monthKey:day), newest wins
+        ov_map: dict[str, dict[str, Any]] = {}
+        for o in l_hab["taskOverrides"] + [x for x in r_hab.get("taskOverrides", []) if isinstance(x, dict)]:
+            k = f"{int(o['habit_id'])}:{o['task_id']}:{o['month_key']}:{int(o['day'])}"
+            tomb_ts = merged_tomb.get(f"habit_task_overrides:{k}")
+            o_ts = ts_ms(o.get("updated_at"))
+            if tomb_ts and ts_ms(tomb_ts) >= o_ts:
+                continue
+            if k not in ov_map or o_ts > ts_ms(ov_map[k].get("updated_at")):
+                ov_map[k] = {key: value for key, value in o.items() if key != "id"}
+        merged_overrides = list(ov_map.values())
+
+        # Pauses
+        pause_map: dict[str, dict[str, Any]] = {}
+        for p in l_hab["pauses"] + [x for x in r_hab.get("pauses", []) if isinstance(x, dict)]:
+            k = f"{int(p['habit_id'])}:{p['start_date']}:{p['end_date']}"
+            tomb_ts = merged_tomb.get(f"habit_pauses:{k}")
+            if tomb_ts and ts_ms(tomb_ts) >= ts_ms(p.get("created_at")):
+                continue
+            if k not in pause_map:
+                pause_map[k] = p
+        merged_pauses = list(pause_map.values())
+
+        # Focus progress (max elapsed_seconds)
+        fp_map: dict[str, dict[str, Any]] = {}
+        for f in l_hab["focusProgress"] + [x for x in r_hab.get("focusProgress", []) if isinstance(x, dict)]:
+            k = f"{int(f['habit_id'])}:{f['month_key']}:{int(f['day'])}"
+            if k not in fp_map or int(f.get("elapsed_seconds", 0)) > int(fp_map[k].get("elapsed_seconds", 0)):
+                fp_map[k] = f
+        merged_fp = list(fp_map.values())
+
+        # Daily notes
+        dn_map: dict[str, dict[str, Any]] = {}
+        for dn in l_hab["dailyNotes"] + [x for x in r_hab.get("dailyNotes", []) if isinstance(x, dict)]:
+            k = f"{dn['monthKey']}:{int(dn['day'])}"
+            if k not in dn_map or ts_ms(dn.get("updatedAt")) > ts_ms(dn_map[k].get("updatedAt")):
+                dn_map[k] = dn
+        merged_dn = list(dn_map.values())
+
+        new_hab = {
+            "definitions": merged_defs,
+            "checks": merged_checks,
+            "pauses": merged_pauses,
+            "subTaskChecks": merged_sub_checks,
+            "taskOverrides": merged_overrides,
+            "focusProgress": merged_fp,
+            "dailyNotes": merged_dn,
+        }
+        if h_changed or new_hab != l_hab:
+            save_habits_bundle(new_hab)
+            changed = True
+
+        save_tombstones(merged_tomb)
+
+        # Determine missing media files referenced in notes/tasks
+        for n in merged_notes:
+            for mname in _extract_media_names(n.get("content", "")):
+                if not (MEDIA / mname).exists():
+                    needed_media.add(mname)
+        for t in merged_tasks:
+            for ip in t.get("imagePaths") or []:
+                mname = Path(str(ip)).name
+                if mname and not (MEDIA / mname).exists():
+                    needed_media.add(mname)
+        for mname in remote.get("mediaFiles", []) if isinstance(remote.get("mediaFiles"), list) else []:
+            safe = Path(str(mname)).name
+            if safe and not (MEDIA / safe).exists():
+                needed_media.add(safe)
+
+        if changed:
+            bump_rev("sync.merge")
+
+    return {
+        "changed": changed,
+        "neededMedia": sorted(needed_media),
+        "snapshot": export_sync_snapshot(),
+    }
+
+
+# ------------------------------------------- network discovery & transport ---
+
+def get_local_lan_ips() -> list[str]:
+    ips: list[str] = []
+    try:
+        out = subprocess.check_output(["ip", "-j", "addr"], text=True, timeout=2)
+        for iface in json.loads(out):
+            if iface.get("ifname", "").startswith(("lo", "tailscale", "docker", "br-", "veth")):
+                continue
+            for addr in iface.get("addr_info", []):
+                if addr.get("family") == "inet" and addr.get("scope") == "global":
+                    ips.append(addr["local"])
+    except Exception:
+        pass
+    return ips
+
+
+def get_lan_broadcast_addrs() -> list[str]:
+    bcasts = {"255.255.255.255"}
+    try:
+        out = subprocess.check_output(["ip", "-j", "addr"], text=True, timeout=2)
+        for iface in json.loads(out):
+            if iface.get("ifname", "").startswith(("lo", "tailscale", "docker", "br-", "veth")):
+                continue
+            for addr in iface.get("addr_info", []):
+                if addr.get("family") == "inet" and addr.get("scope") == "global":
+                    b = addr.get("broadcast")
+                    if b:
+                        bcasts.add(b)
+    except Exception:
+        pass
+    return sorted(bcasts)
+
+
+def get_tailscale_info() -> tuple[str | None, list[dict[str, Any]]]:
+    """Return (self_tailscale_ip, online_peers) via `tailscale status --json`."""
+    try:
+        out = subprocess.check_output(["tailscale", "status", "--json"], text=True, stderr=subprocess.DEVNULL, timeout=2.5)
+        data = json.loads(out)
+    except Exception:
+        return None, []
+    self_ips = (data.get("Self") or {}).get("TailscaleIPs") or []
+    self_ip = next((ip for ip in self_ips if "." in ip), self_ips[0] if self_ips else None)
+    peers: list[dict[str, Any]] = []
+    for p in (data.get("Peer") or {}).values():
+        if not isinstance(p, dict) or not p.get("Online"):
+            continue
+        p_ips = p.get("TailscaleIPs") or []
+        v4 = [ip for ip in p_ips if "." in ip]
+        v6 = [ip for ip in p_ips if ":" in ip]
+        host = v4[0] if v4 else (v6[0] if v6 else None)
+        if host:
+            peers.append({
+                "host": host,
+                "name": p.get("HostName") or p.get("DNSName") or host,
+                "os": p.get("OS") or "",
+                "transport": "tailscale",
+            })
+    return self_ip, peers
+
+
+def _format_http_host(host: str) -> str:
+    if ":" in host and not host.startswith("["):
+        return f"[{host}]"
+    return host
+
+
+def _http_req(host: str, port: int, path: str, cfg: dict[str, Any], method: str = "GET", body: bytes | None = None, timeout: float = 3.0) -> tuple[int, bytes]:
+    url = f"http://{_format_http_host(host)}:{port}{path}"
+    ts = str(int(time.time()))
+    headers = {
+        "User-Agent": "quibbit-bridge/2",
+        "X-Quibbit-Ts": ts,
+        "X-Quibbit-Auth": sign_request(cfg, method, path.split("?", 1)[0], ts, body or b""),
+    }
+    if body is not None:
+        headers["Content-Type"] = "application/json"
+    req = urllib.request.Request(url, data=body, headers=headers, method=method)
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return resp.status, resp.read()
+
+
+def verified_hello(host: str, port: int, cfg: dict[str, Any], timeout: float = 1.5) -> dict[str, Any]:
+    """Ask the peer to prove it knows the pairing code before sending it any data."""
+    if not _clean_code(cfg.get("sync_secret")):
+        raise RuntimeError("not paired: run quibbit-bridge pair")
+    nonce = secrets.token_hex(16)
+    try:
+        _, raw = _http_req(host, port, f"/api/v1/hello?nonce={nonce}", cfg, timeout=timeout)
+    except urllib.error.HTTPError as exc:
+        if exc.code == 403:
+            raise RuntimeError("pairing code does not match") from exc
+        raise
+    hello = json.loads(raw.decode("utf-8"))
+    if not hmac.compare_digest(str(hello.get("proof") or ""), _hmac_hex(cfg, f"hello\n{nonce}")):
+        raise RuntimeError("peer did not prove the pairing code")
+    return hello
+
+
+def sync_with_peer(host: str, port: int, cfg: dict[str, Any], transport: str = "lan") -> dict[str, Any]:
+    """Perform a full two-way sync + missing media transfer with a single peer."""
+    verified_hello(host, port, cfg)
+    local_snap = export_sync_snapshot()
+    payload = json.dumps(local_snap).encode("utf-8")
+    status, resp_bytes = _http_req(host, port, "/api/v1/sync", cfg, method="POST", body=payload, timeout=5.0)
+    if status != 200:
+        raise RuntimeError(f"HTTP {status}")
+    remote_resp = json.loads(resp_bytes.decode("utf-8"))
+    remote_snap = remote_resp.get("snapshot", remote_resp)
+    res = merge_remote_snapshot(remote_snap)
+
+    # Pull needed media from peer
+    for mname in res["neededMedia"]:
+        safe = Path(mname).name
+        if not safe:
+            continue
+        try:
+            st, mbytes = _http_req(host, port, f"/api/v1/media/{urllib.parse.quote(safe)}", cfg, method="GET", timeout=10.0)
+            if st == 200 and mbytes:
+                MEDIA.mkdir(parents=True, exist_ok=True)
+                (MEDIA / safe).write_bytes(mbytes)
+        except Exception:
+            pass
+
+    # Push media peer asked for
+    for mname in remote_resp.get("neededMedia", []) if isinstance(remote_resp, dict) else []:
+        safe = Path(mname).name
+        p = MEDIA / safe
+        if safe and p.is_file():
+            try:
+                _http_req(host, port, f"/api/v1/media/{urllib.parse.quote(safe)}", cfg, method="POST", body=p.read_bytes(), timeout=10.0)
+            except Exception:
+                pass
+
+    record_sync(remote_snap, host, port, transport)
+
+    return {
+        "ok": True,
+        "peer": str(remote_snap.get("deviceId") or host),
+        "host": host,
+        "transport": transport,
+        "changed": res["changed"],
+        "remoteRev": remote_snap.get("rev"),
+    }
+
+
+def record_sync(remote_snap: dict[str, Any], host: str, port: int, transport: str) -> None:
+    """Remember who we last synced with (shown in the desktop header)."""
+    with store_lock():
+        peers = _read_json("peers", {})
+        if not isinstance(peers, dict):
+            peers = {}
+        pid = str(remote_snap.get("deviceId") or host)
+        old = peers.get(pid) if isinstance(peers.get(pid), dict) else {}
+        if not host:  # came over the internet: keep the address we can still dial at home
+            host, port = old.get("host", ""), old.get("port", port)
+        peers[pid] = {
+            "deviceId": pid,
+            "name": str(remote_snap.get("deviceName") or host),
+            "host": host,
+            "port": port,
+            "transport": transport,
+            "rev": remote_snap.get("rev", 0),
+            "lastSyncAt": utc_now_iso(),
+        }
+        _write_json("peers", peers)
+        meta = get_meta()
+        meta["lastSyncAt"] = utc_now_iso()
+        meta["lastPeer"] = pid
+        meta["lastPeerName"] = peers[pid]["name"]
+        _write_json("meta", meta)
+
+
+# ------------------------------------------------------------- reminders ---
+
+REMINDER_LATE_LIMIT = dt.timedelta(hours=24)
+
+
+def _clock_today(value: Any, today: dt.date) -> dt.datetime | None:
+    """Today's occurrence of a habit reminder given as ISO datetime or HH:MM."""
+    s = str(value or "").strip()
+    m = re.fullmatch(r"(\d{1,2}):(\d{2})", s)
+    if m:
+        return dt.datetime.combine(today, dt.time(int(m.group(1)) % 24, int(m.group(2)) % 60))
+    parsed = parse_local_dt(s)
+    if not parsed:
+        return None
+    return dt.datetime.combine(today, dt.time(parsed.hour, parsed.minute))
+
+
+def clock12(when: dt.datetime) -> str:
+    return f"{when.hour % 12 or 12}:{when.minute:02d} {'AM' if when.hour < 12 else 'PM'}"
+
+
+def due_reminders(now: dt.datetime) -> list[dict[str, Any]]:
+    """Everything whose reminder time has arrived and is not finished."""
+    with store_lock(shared=True):
+        tasks = load_tasks()
+        bundle = load_habits_bundle()
+        goals = load_goals()
+    out: list[dict[str, Any]] = []
+    for t in tasks:
+        when = parse_local_dt(t.get("reminderAt"))
+        if when:
+            when = when.replace(tzinfo=None)
+        if t["completed"] or not when or not (dt.timedelta(0) <= now - when <= REMINDER_LATE_LIMIT):
+            continue
+        out.append({"key": f"task:{t['id']}:{t['reminderAt']}", "kind": "task", "id": t["id"],
+                    "title": t["title"], "body": f"Task - {clock12(when)}", "urgent": t["priority"] == 1})
+    today = now.date()
+    month, day = today.strftime("%Y-%m"), today.day
+    done = {int(c["habitId"]) for c in bundle["checks"] if c["monthKey"] == month and int(c["day"]) == day}
+    sub_done = {(int(c["habit_id"]), c["sub_task_name"]) for c in bundle["subTaskChecks"]
+                if c["month_key"] == month and int(c["day"]) == day}
+    for h in bundle["definitions"]:
+        hid = int(h["id"])
+        if h.get("deletedAt") or hid in done or not _habit_allowed_today(h, today) \
+                or _habit_is_paused(bundle["pauses"], hid, today):
+            continue
+        slots = [("", h.get("reminderAt"))] + list((h.get("subTaskReminders") or {}).items())
+        for sub_name, value in slots:
+            if (hid, sub_name) in sub_done:
+                continue
+            when = _clock_today(value, today) if value else None
+            if not when or not (dt.timedelta(0) <= now - when <= dt.timedelta(hours=6)):
+                continue
+            out.append({"key": f"habit:{hid}:{sub_name}:{today}:{when:%H%M}", "kind": "habit", "id": hid,
+                        "sub": sub_name, "title": sub_name or h["name"],
+                        "body": f"Habit: {h['name']}" if sub_name else "Habit reminder", "urgent": False})
+    if now.hour >= 9:
+        for g in goals:
+            deadline = parse_local_dt(g.get("deadline"))
+            if not deadline or g.get("progress", 0) >= 1:
+                continue
+            left = (deadline.date() - today).days
+            if left in (0, 1):
+                out.append({"key": f"goal:{g['id']}:{today}", "kind": "goal", "id": g["id"], "title": g["title"],
+                            "body": "Goal deadline today" if left == 0 else "Goal deadline tomorrow", "urgent": False})
+    return out
+
+
+_REMINDER_LOCK = threading.Lock()
+
+
+def _reminder_state(update=None) -> dict[str, Any]:
+    with _REMINDER_LOCK, store_lock():
+        state = _read_json("reminders", {})
+        if not isinstance(state, dict):
+            state = {}
+        state.setdefault("fired", {})
+        state.setdefault("snoozed", {})
+        if update:
+            update(state)
+            _write_json("reminders", state)
+        return state
+
+
+def _show_reminder(item: dict[str, Any], cfg: dict[str, Any]) -> None:
+    cmd = [os.environ.get("QUIBBIT_NOTIFY_CMD", "notify-send"), "-a", "Quibbit",
+           "-u", "critical" if item["urgent"] else "normal"]
+    blocked = False
+    if item["kind"] == "habit" and not item.get("sub"):
+        bundle = load_habits_bundle()
+        h = next((d for d in bundle["definitions"] if int(d["id"]) == int(item["id"])), None)
+        mk, day, _ = _month_day(None)
+        blocked = bool(h and habit_progress(bundle, h, mk, day)[2])
+    if item["kind"] != "goal":
+        done_action = "open=Open" if blocked else "done=Done"
+        cmd += ["-A", done_action, "-A", "snooze=Snooze 10 min", "-A", "hour=Snooze 1 hour"]
+    cmd += ["--", item["title"] or "Reminder", item["body"]]
+    key = item["key"]
+    try:
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=1800)
+    except subprocess.TimeoutExpired:
+        return
+    except OSError:
+        res = None
+    if res is None or res.returncode != 0:
+        _reminder_state(lambda st: st["fired"].pop(key, None))  # try again next tick
+        return
+    action = res.stdout.strip()
+    if action == "open":
+        subprocess.run(["omarchy-shell", "io.github.cl-ali.quibbit", "workspace", "habits"], check=False)
+    elif action == "done":
+        if item["kind"] == "task":
+            _task_done(argparse.Namespace(id=item["id"]), True, cfg)
+        elif item.get("sub"):
+            habits_subtask(argparse.Namespace(id=item["id"], subtask=item["sub"], date=None), cfg)
+        else:
+            _set_habit_check(item["id"], True, None, None, cfg)
+    elif action in ("snooze", "hour"):
+        until = local_now().replace(tzinfo=None) + dt.timedelta(minutes=10 if action == "snooze" else 60)
+        _reminder_state(lambda st: st["snoozed"].__setitem__(key, until.isoformat(timespec="seconds")))
+
+
+def reminder_tick(cfg: dict[str, Any], now: dt.datetime | None = None) -> list[dict[str, Any]]:
+    now = now or local_now().replace(tzinfo=None)
+    state = _reminder_state()
+    ready = []
+    for item in due_reminders(now):
+        snooze = state["snoozed"].get(item["key"])
+        if snooze:
+            if now.isoformat(timespec="seconds") >= snooze:
+                ready.append(item)
+        elif item["key"] not in state["fired"]:
+            ready.append(item)
+    if ready:
+        def mark(st):
+            for item in ready:
+                st["fired"][item["key"]] = now.isoformat(timespec="seconds")
+                st["snoozed"].pop(item["key"], None)
+            old = (now - dt.timedelta(days=7)).isoformat(timespec="seconds")
+            st["fired"] = {k: v for k, v in st["fired"].items() if v >= old}
+        _reminder_state(mark)
+    return ready
+
+
+def reminder_loop(cfg: dict[str, Any], stop: threading.Event) -> None:
+    while not stop.is_set():
+        try:
+            for item in reminder_tick(cfg):
+                threading.Thread(target=_show_reminder, args=(item, cfg), daemon=True).start()
+        except Exception as exc:  # a bad record must not end all reminders
+            print(f"reminders: {exc}", file=sys.stderr)
+        stop.wait(10.0)
+
+
+# ----------------------------------------------------- HTTP server & daemon --
+
+def net_settings(cfg: dict[str, Any]) -> dict[str, Any]:
+    """Internet sync settings as the phone needs to know them."""
+    return {"netRelay": str(cfg.get("relay_url") or "").rstrip("/"),
+            "stun": list(cfg.get("stun_servers") or [])}
+
+
+def api_call(cfg: dict[str, Any], method: str, path: str, body: bytes,
+             route: str, client_host: str = "") -> tuple[int, bytes]:
+    """Sync and media requests, shared by the LAN server and internet sync.
+
+    The caller must already have proven it knows the pairing code.
+    """
+    def reply(status: int, obj: Any) -> tuple[int, bytes]:
+        return status, json.dumps(obj, ensure_ascii=False).encode("utf-8")
+
+    if method == "GET" and path == "/api/v1/rev":
+        # Lets a phone on the internet skip a full sync when nothing changed here.
+        with store_lock(shared=True):
+            return reply(200, {"ok": True, "rev": get_meta()["rev"], **net_settings(cfg)})
+    if method == "POST" and path == "/api/v1/sync":
+        try:
+            remote = json.loads(body.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            return reply(400, {"ok": False, "error": "invalid json"})
+        res = merge_remote_snapshot(remote)
+        record_sync(remote, client_host, DEFAULT_HTTP_PORT, route)
+        return reply(200, {
+            "ok": True,
+            "changed": res["changed"],
+            "neededMedia": res["neededMedia"],
+            "snapshot": res["snapshot"],
+            **net_settings(cfg),
+        })
+    if path.startswith("/api/v1/media/"):
+        name = Path(urllib.parse.unquote(path[len("/api/v1/media/"):])).name
+        if method == "GET":
+            f = MEDIA / name
+            if not name or not f.is_file():
+                return reply(404, {"ok": False, "error": "not found"})
+            return 200, f.read_bytes()
+        if method == "POST":
+            if not MEDIA_NAME_RE.fullmatch(name):
+                return reply(400, {"ok": False, "error": "bad name"})
+            MEDIA.mkdir(parents=True, exist_ok=True)
+            (MEDIA / name).write_bytes(body)
+            return reply(200, {"ok": True, "name": name})
+    return reply(404, {"ok": False, "error": "unknown route"})
+
+
+def start_internet_sync(cfg: dict[str, Any], stop: threading.Event) -> bool:
+    """Answer phones that are on another network, if a signal server is set."""
+    server = str(cfg.get("relay_url") or "").strip()
+    if not server:
+        return False
+    if quibbit_net is None or not quibbit_net.available():
+        print("internet sync needs quibbit_net.py and python-cryptography", file=sys.stderr)
+        return False
+    listener = quibbit_net.Listener(
+        server, cfg.get("sync_secret", ""), list(cfg.get("stun_servers") or []),
+        lambda method, path, body, route: api_call(cfg, method, path, body, route),
+        get_local_lan_ips, DATA / "net.json", stop,
+        log=lambda m: print(m, file=sys.stderr, flush=True))
+    threading.Thread(target=listener.run, daemon=True, name="net-sync").start()
+    return True
+
+class _SyncHTTPHandler(http.server.BaseHTTPRequestHandler):
+    cfg: dict[str, Any] = {}
+
+    def log_message(self, format, *args):
+        return  # Keep daemon quiet
+
+    def address_string(self):
+        return self.client_address[0]
+
+    def _authorized(self, body: bytes = b"") -> bool:
+        return request_is_authorized(
+            self.cfg, self.command, self.path.split("?", 1)[0],
+            self.headers.get("X-Quibbit-Ts", ""), self.headers.get("X-Quibbit-Auth", ""), body)
+
+    def _send_json(self, code: int, obj: Any) -> None:
+        raw = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(raw)))
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def do_GET(self):
+        if not self._authorized():
+            self._send_json(403, {"ok": False, "error": "forbidden"})
+            return
+        parsed = urllib.parse.urlparse(self.path)
+        if parsed.path == "/api/v1/hello":
+            with store_lock(shared=True):
+                meta = get_meta()
+            ts_ip, _ = get_tailscale_info()
+            nonce = urllib.parse.parse_qs(parsed.query).get("nonce", [""])[0]
+            self._send_json(200, {
+                "ok": True,
+                "proof": _hmac_hex(self.cfg, f"hello\n{nonce}"),
+                "deviceId": meta["deviceId"],
+                "deviceName": meta["deviceName"],
+                "rev": meta["rev"],
+                "port": int(self.cfg.get("http_port", DEFAULT_HTTP_PORT)),
+                "lanIps": get_local_lan_ips(),
+                "tailscaleIp": ts_ip,
+            })
+            return
+        if parsed.path == "/api/v1/state":
+            self._send_json(200, export_sync_snapshot())
+            return
+        if parsed.path == "/api/v1/events":
+            qs = urllib.parse.parse_qs(parsed.query)
+            since = int(qs.get("since", ["0"])[0] or 0)
+            with _REV_COND:
+                cur_rev = get_meta()["rev"]
+                if cur_rev <= since:
+                    _REV_COND.wait(timeout=20.0)
+                cur_rev = get_meta()["rev"]
+            self._send_json(200, {"ok": True, "rev": cur_rev})
+            return
+        if parsed.path.startswith("/api/v1/media/"):
+            self._send_api("GET", parsed.path, b"")
+            return
+        self._send_json(404, {"ok": False, "error": "unknown route"})
+
+    def do_POST(self):
+        length = int(self.headers.get("Content-Length", "0") or 0)
+        if length > 50 * 1024 * 1024:
+            self._send_json(413, {"ok": False, "error": "payload too large"})
+            return
+        body = self.rfile.read(length)
+        if not self._authorized(body):
+            self._send_json(403, {"ok": False, "error": "forbidden"})
+            return
+        parsed = urllib.parse.urlparse(self.path)
+        self._send_api("POST", parsed.path, body)
+
+    def _send_api(self, method: str, path: str, body: bytes) -> None:
+        status, raw = api_call(self.cfg, method, path, body, "incoming", self.client_address[0])
+        is_file = method == "GET" and status == 200
+        self.send_response(status)
+        self.send_header("Content-Type", "application/octet-stream" if is_file else "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(raw)))
+        self.end_headers()
+        self.wfile.write(raw)
+
+
+class _ThreadingHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+    def server_bind(self):
+        socketserver.TCPServer.server_bind(self)
+        host, port = self.server_address[:2]
+        self.server_name = host
+        self.server_port = port
+
+
+class SyncDaemon:
+    """Runs HTTP sync server + UDP LAN beacon + Tailscale & LAN continuous sync."""
+
+    def __init__(self, cfg: dict[str, Any]):
+        self.cfg = cfg
+        self.http_port = int(cfg.get("http_port", DEFAULT_HTTP_PORT))
+        self.udp_port = int(cfg.get("udp_port", DEFAULT_UDP_PORT))
+        self.stop_event = threading.Event()
+        self.sync_trigger = threading.Event()
+        self._discovered: dict[str, dict[str, Any]] = {}
+        self._lock = threading.Lock()
+        self._udp_sock: socket.socket | None = None
+        self._http_server: _ThreadingHTTPServer | None = None
+
+    def start(self) -> None:
+        ensure_migrated()
+        ensure_pairing(self.cfg)
+        pid_file = DATA / "daemon.pid"
+        pid_file.write_text(f"{os.getpid()}\n", encoding="utf-8")
+
+        handler_cls = type("QuibbitSyncHandler", (_SyncHTTPHandler,), {"cfg": self.cfg})
+        self._http_server = _ThreadingHTTPServer(("0.0.0.0", self.http_port), handler_cls)
+        threading.Thread(target=self._http_server.serve_forever, daemon=True, name="http-sync").start()
+
+        if self.cfg.get("lan_udp_sync", True):
+            self._setup_udp()
+            threading.Thread(target=self._udp_listen_loop, daemon=True, name="udp-listen").start()
+            threading.Thread(target=self._udp_beacon_loop, daemon=True, name="udp-beacon").start()
+
+        threading.Thread(target=self._local_watch_loop, daemon=True, name="local-watch").start()
+        threading.Thread(target=self._peer_sync_loop, daemon=True, name="peer-sync").start()
+        start_internet_sync(self.cfg, self.stop_event)
+        if self.cfg.get("notifications", True):
+            threading.Thread(target=reminder_loop, args=(self.cfg, self.stop_event), daemon=True, name="reminders").start()
+
+    def stop(self) -> None:
+        self.stop_event.set()
+        self.sync_trigger.set()
+        if self._http_server:
+            try:
+                self._http_server.shutdown()
+                self._http_server.server_close()
+            except Exception:
+                pass
+        if self._udp_sock:
+            try:
+                self._udp_sock.close()
+            except Exception:
+                pass
+        try:
+            (DATA / "daemon.pid").unlink(missing_ok=True)
+        except OSError:
+            pass
+
+    def _setup_udp(self) -> None:
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+        with contextlib.suppress(OSError):
+            sock.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_TTL, 2)
+            sock.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_LOOP, 1)
+            mreq = socket.inet_aton(UDP_MULTICAST_GROUP) + socket.inet_aton("0.0.0.0")
+            sock.setsockopt(socket.IPPROTO_IP, socket.IP_ADD_MEMBERSHIP, mreq)
+        sock.settimeout(1.0)
+        sock.bind(("0.0.0.0", self.udp_port))
+        self._udp_sock = sock
+
+    def _send_udp_beacon(self, msg_type: str = "announce", target: tuple[str, int] | None = None) -> None:
+        if not self._udp_sock:
+            return
+        with store_lock(shared=True):
+            meta = get_meta()
+        payload = json.dumps({
+            "magic": UDP_MAGIC,
+            "type": msg_type,
+            "deviceId": meta["deviceId"],
+            "deviceName": meta["deviceName"],
+            "httpPort": self.http_port,
+            "rev": meta["rev"],
+            "lanIps": get_local_lan_ips(),
+        }).encode("utf-8")
+        if target:
+            with contextlib.suppress(OSError):
+                self._udp_sock.sendto(payload, target)
+            return
+        for dest in [UDP_MULTICAST_GROUP] + get_lan_broadcast_addrs():
+            with contextlib.suppress(OSError):
+                self._udp_sock.sendto(payload, (dest, self.udp_port))
+
+    def _udp_beacon_loop(self) -> None:
+        while not self.stop_event.is_set():
+            self._send_udp_beacon("announce")
+            self.stop_event.wait(4.0)
+
+    def _udp_listen_loop(self) -> None:
+        my_id = get_meta()["deviceId"]
+        while not self.stop_event.is_set() and self._udp_sock:
+            try:
+                raw, addr = self._udp_sock.recvfrom(8192)
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            try:
+                msg = json.loads(raw.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                continue
+            if msg.get("magic") != UDP_MAGIC:
+                continue
+            sender_id = str(msg.get("deviceId") or "")
+            if msg.get("type") == "local_changed":
+                self._send_udp_beacon("changed")
+                self.sync_trigger.set()
+                continue
+            if not sender_id or sender_id == my_id:
+                continue
+            peer_port = int(msg.get("httpPort") or DEFAULT_HTTP_PORT)
+            with self._lock:
+                self._discovered[sender_id] = {
+                    "host": addr[0],
+                    "port": peer_port,
+                    "rev": msg.get("rev", 0),
+                    "transport": "udp-lan",
+                    "lastSeen": time.time(),
+                }
+            if msg.get("type") == "discover":
+                self._send_udp_beacon("announce", target=(addr[0], addr[1]))
+            self.sync_trigger.set()
+
+    def _local_watch_loop(self) -> None:
+        last_rev = get_meta()["rev"]
+        while not self.stop_event.is_set():
+            self.stop_event.wait(0.4)
+            cur_rev = get_meta()["rev"]
+            if cur_rev != last_rev:
+                last_rev = cur_rev
+                self._send_udp_beacon("changed")
+                self.sync_trigger.set()
+
+    def _collect_candidate_peers(self) -> list[tuple[str, int, str]]:
+        candidates: list[tuple[str, int, str]] = []
+        seen: set[tuple[str, int]] = set()
+
+        def add(host: str, port: int, transport: str):
+            h = str(host or "").strip()
+            if not h or (h, port) in seen:
+                return
+            seen.add((h, port))
+            candidates.append((h, port, transport))
+
+        # 1. UDP-discovered LAN peers (seen in last 5 min)
+        now_t = time.time()
+        with self._lock:
+            for info in self._discovered.values():
+                if now_t - info["lastSeen"] < 300:
+                    add(info["host"], info["port"], info["transport"])
+
+        # 2. Tailscale online peers
+        if self.cfg.get("tailscale_sync", True):
+            _, ts_peers = get_tailscale_info()
+            for tp in ts_peers:
+                add(tp["host"], self.http_port, "tailscale")
+
+        # 3. Manual peers from config
+        for mp in self.cfg.get("manual_peers", []) or []:
+            if isinstance(mp, str) and mp.strip():
+                if ":" in mp and mp.count(":") == 1:
+                    h, p = mp.split(":", 1)
+                    add(h, int(p), "manual")
+                else:
+                    add(mp, self.http_port, "manual")
+
+        # 4. Previously synced peers
+        saved_peers = _read_json("peers", {})
+        if isinstance(saved_peers, dict):
+            for sp in saved_peers.values():
+                if isinstance(sp, dict) and sp.get("host"):
+                    add(sp["host"], int(sp.get("port") or self.http_port), sp.get("transport", "saved"))
+
+        return candidates
+
+    def _peer_sync_loop(self) -> None:
+        interval = max(2, int(self.cfg.get("sync_interval_seconds", 5)))
+        peer_last_rev: dict[str, int] = {}
+        while not self.stop_event.is_set():
+            my_id = get_meta()["deviceId"]
+            for host, port, transport in self._collect_candidate_peers():
+                if self.stop_event.is_set():
+                    break
+                try:
+                    hello = verified_hello(host, port, self.cfg, timeout=1.2)
+                    pid = str(hello.get("deviceId") or host)
+                    if pid == my_id:
+                        continue
+                    r_rev = int(hello.get("rev", 0))
+                    # Sync if peer has unseen rev OR local rev changed
+                    if peer_last_rev.get(pid) != r_rev or self.sync_trigger.is_set():
+                        sync_with_peer(host, port, self.cfg, transport=transport)
+                        peer_last_rev[pid] = r_rev
+                except Exception:
+                    continue
+            self.sync_trigger.clear()
+            self.sync_trigger.wait(timeout=interval)
+
+
+# ----------------------------------------------------------- sync/peer CLI ---
+
+def cmd_status(_a, cfg):
+    with store_lock(shared=True):
+        ensure_migrated()
+        meta = get_meta()
+        notes = load_notes()
+        tasks = load_tasks()
+        habits = load_habits_bundle()
+        goals = load_goals()
+        peers = _read_json("peers", {})
+    pid_file = DATA / "daemon.pid"
+    daemon_running = False
+    if pid_file.exists():
+        try:
+            pid = int(pid_file.read_text().strip())
+            os.kill(pid, 0)
+            daemon_running = True
+        except Exception:
+            daemon_running = False
+    ts_ip, ts_peers = get_tailscale_info()
+    return {
+        "deviceId": meta["deviceId"],
+        "deviceName": meta["deviceName"],
+        "rev": meta["rev"],
+        "notes": len(notes),
+        "tasks": len(tasks),
+        "habits": len([h for h in habits["definitions"] if not h.get("deletedAt")]),
+        "goals": len(goals),
+        "daemonRunning": daemon_running,
+        "pairingCode": format_code(cfg.get("sync_secret", "")),
+        "firewallBlocksLan": firewall_blocks_lan(cfg),
+        "httpPort": int(cfg.get("http_port", DEFAULT_HTTP_PORT)),
+        "udpPort": int(cfg.get("udp_port", DEFAULT_UDP_PORT)),
+        "lanIps": get_local_lan_ips(),
+        "tailscaleIp": ts_ip,
+        "tailscaleOnlinePeers": len(ts_peers),
+        "internetSync": str(cfg.get("relay_url") or ""),
+        "peers": list(peers.values()) if isinstance(peers, dict) else [],
+        "lastSyncAt": meta.get("lastSyncAt"),
+        "lastPeerName": meta.get("lastPeerName"),
+        "synced": bool(meta.get("lastSyncAt")) or daemon_running,
+        "data": str(DATA),
+    }
+
+
+def _discover_udp_once(cfg: dict[str, Any], timeout: float = 1.0) -> list[tuple[str, int]]:
+    if not cfg.get("lan_udp_sync", True):
+        return []
+    found: list[tuple[str, int]] = []
+    my_id = get_meta()["deviceId"]
+    port = int(cfg.get("udp_port", DEFAULT_UDP_PORT))
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+    sock.settimeout(timeout)
+    try:
+        probe = json.dumps({"magic": UDP_MAGIC, "type": "discover", "deviceId": my_id}).encode("utf-8")
+        for bcast in get_lan_broadcast_addrs():
+            with contextlib.suppress(OSError):
+                sock.sendto(probe, (bcast, port))
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            try:
+                raw, addr = sock.recvfrom(4096)
+                msg = json.loads(raw.decode("utf-8"))
+                if msg.get("magic") == UDP_MAGIC and msg.get("deviceId") != my_id:
+                    found.append((addr[0], int(msg.get("httpPort") or DEFAULT_HTTP_PORT)))
+            except socket.timeout:
+                break
+            except Exception:
+                continue
+    finally:
+        sock.close()
+    return found
+
+
+def cmd_sync(a, cfg):
+    ensure_migrated()
+    ensure_pairing(cfg)
+    notify_daemon_udp(cfg)
+    explicit_peer = getattr(a, "peer", None)
+    targets: list[tuple[str, int, str]] = []
+    port = int(cfg.get("http_port", DEFAULT_HTTP_PORT))
+    if explicit_peer:
+        if ":" in explicit_peer and explicit_peer.count(":") == 1:
+            h, p = explicit_peer.split(":", 1)
+            targets.append((h, int(p), "manual"))
+        else:
+            targets.append((explicit_peer, port, "manual"))
+    else:
+        for h, p in _discover_udp_once(cfg, timeout=0.6):
+            targets.append((h, p, "udp-lan"))
+        if cfg.get("tailscale_sync", True):
+            _, ts_peers = get_tailscale_info()
+            for tp in ts_peers:
+                targets.append((tp["host"], port, "tailscale"))
+        for mp in cfg.get("manual_peers", []) or []:
+            if isinstance(mp, str) and mp.strip():
+                targets.append((mp.strip(), port, "manual"))
+        saved = _read_json("peers", {})
+        if isinstance(saved, dict):
+            for sp in saved.values():
+                if isinstance(sp, dict) and sp.get("host"):
+                    targets.append((sp["host"], int(sp.get("port") or port), sp.get("transport", "saved")))
+
+    dedup: list[tuple[str, int, str]] = []
+    seen = set()
+    for h, p, tr in targets:
+        if (h, p) not in seen:
+            seen.add((h, p))
+            dedup.append((h, p, tr))
+
+    results = []
+    errors = []
+    for h, p, tr in dedup:
+        try:
+            results.append(sync_with_peer(h, p, cfg, transport=tr))
+        except Exception as exc:
+            errors.append({"host": h, "port": p, "transport": tr, "error": str(exc)})
+    out = {"ok": True, "syncedPeers": results, "rev": get_meta()["rev"]}
+    if explicit_peer and errors:
+        out["errors"] = errors
+    return out
+
+
+def peers_list(_a, cfg):
+    saved = _read_json("peers", {})
+    ts_ip, ts_peers = get_tailscale_info()
+    return {
+        "manualPeers": cfg.get("manual_peers", []),
+        "savedPeers": list(saved.values()) if isinstance(saved, dict) else [],
+        "tailscaleSelf": ts_ip,
+        "tailscaleOnline": ts_peers,
+    }
+
+
+def peers_add(a, cfg):
+    peers = list(cfg.get("manual_peers", []) or [])
+    if a.host not in peers:
+        peers.append(a.host)
+        cfg["manual_peers"] = peers
+        save_config(cfg)
+    notify_daemon_udp(cfg)
+    return {"ok": True, "manualPeers": peers}
+
+
+def peers_rm(a, cfg):
+    peers = [p for p in (cfg.get("manual_peers", []) or []) if p != a.host]
+    cfg["manual_peers"] = peers
+    save_config(cfg)
+    return {"ok": True, "manualPeers": peers}
+
+
+def cmd_setup(_a, _cfg):
+    return quibbit_setup.setup(Path(__file__).resolve())
+
+
+def cmd_uninstall(_a, _cfg):
+    return quibbit_setup.uninstall()
+
+
+def cmd_shortcuts(a, _cfg):
+    if a.action == "add":
+        return quibbit_setup.shortcuts_add(a.replace)
+    return {"status": quibbit_setup.shortcuts_status, "later": quibbit_setup.shortcuts_later,
+            "remove": quibbit_setup.shortcuts_remove}[a.action]()
+
+
+def cmd_net(a, cfg):
+    """Turn internet sync on (--server) or off, and show how it is set."""
+    server = str(getattr(a, "server", None) or "").strip().rstrip("/")
+    if server and not re.fullmatch(r"https?://[^\s/]+(/[^\s]*)?", server):
+        raise ValueError("server must look like https://ntfy.example.com")
+    if server or getattr(a, "off", False):
+        cfg["relay_url"] = server
+        save_config(cfg)
+        subprocess.run(["systemctl", "--user", "try-restart", "quibbit-bridge.service"],
+                       check=False, capture_output=True)
+    ready = quibbit_net is not None and quibbit_net.available()
+    return {"ok": True, **net_settings(cfg), "ready": ready}
+
+
+def cmd_daemon(_a, cfg):
+    daemon = SyncDaemon(cfg)
+    daemon.start()
+    print(
+        f"quibbit-bridge daemon listening http=:{daemon.http_port} udp=:{daemon.udp_port} "
+        f"lan={get_local_lan_ips()} ts={get_tailscale_info()[0]}",
+        file=sys.stderr,
+    )
+    try:
+        while not daemon.stop_event.is_set():
+            time.sleep(1.0)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        daemon.stop()
+    return {"ok": True}
+
+
+def cmd_export(_a, _cfg):
+    return export_sync_snapshot()
+
+
+def cmd_import(a, cfg):
+    blob = json.loads(Path(a.file).read_text(encoding="utf-8"))
+    if isinstance(blob, dict):
+        res = merge_remote_snapshot(blob)
+        notify_daemon_udp(cfg)
+        return {"ok": True, "changed": res["changed"]}
+    return {"ok": False, "error": "invalid import file"}
+
+
+# ------------------------------------------------------------------- main ----
+
+def build_parser() -> argparse.ArgumentParser:
+    json_parent = argparse.ArgumentParser(add_help=False)
+    json_parent.add_argument("--json", action="store_true")
+    p = argparse.ArgumentParser(prog="quibbit-bridge", parents=[json_parent])
+    sub = p.add_subparsers(dest="group")
+
+    # notes
+    n = sub.add_parser("notes").add_subparsers(dest="cmd", required=True)
+    nl = n.add_parser("list", parents=[json_parent])
+    nl.add_argument("--search", default="")
+    nl.add_argument("--category", default="")
+    nl.add_argument("--include-private", action="store_true")
+    nl.set_defaults(fn=notes_list)
+
+    nadd = n.add_parser("add", parents=[json_parent])
+    nadd.add_argument("text")
+    nadd.add_argument("--title")
+    nadd.add_argument("--color", default="")
+    nadd.add_argument("--color-value", type=int, default=None)
+    nadd.add_argument("--category", default="General")
+    nadd.add_argument("--pinned", action="store_true")
+    nadd.add_argument("--private", action="store_true")
+    nadd.set_defaults(fn=notes_add)
+
+    nsave = n.add_parser("save", parents=[json_parent])
+    nsave.add_argument("id")
+    nsave.add_argument("--title")
+    nsave.add_argument("--content")
+    nsave.add_argument("--color")
+    nsave.add_argument("--color-value", type=int)
+    nsave.add_argument("--category")
+    nsave.add_argument("--pinned", type=lambda s: s.lower() in ("1", "true", "yes"))
+    nsave.add_argument("--private", type=lambda s: s.lower() in ("1", "true", "yes"))
+    nsave.set_defaults(fn=notes_save)
+
+    npin = n.add_parser("pin", parents=[json_parent])
+    npin.add_argument("id")
+    npin.add_argument("state", nargs="?", choices=["on", "off"])
+    npin.set_defaults(fn=notes_pin)
+
+    npriv = n.add_parser("private", parents=[json_parent])
+    npriv.add_argument("id")
+    npriv.add_argument("state", nargs="?", choices=["on", "off"])
+    npriv.set_defaults(fn=notes_private)
+
+    nrm = n.add_parser("rm", parents=[json_parent])
+    nrm.add_argument("id")
+    nrm.set_defaults(fn=notes_rm)
+
+    # tasks
+    t = sub.add_parser("tasks").add_subparsers(dest="cmd", required=True)
+    tl = t.add_parser("list", parents=[json_parent])
+    tl.add_argument("--filter", default="all")
+    tl.add_argument("--search", default="")
+    tl.add_argument("--tag", default="")
+    tl.add_argument("--goal", default="")
+    tl.set_defaults(fn=tasks_list)
+
+    tadd = t.add_parser("add", parents=[json_parent])
+    tadd.add_argument("text")
+    tadd.add_argument("--desc", default="")
+    tadd.add_argument("--due", default="")
+    tadd.add_argument("--priority", default="4")
+    tadd.add_argument("--cat", action="append")
+    tadd.add_argument("--goal-id")
+    tadd.add_argument("--goal-title")
+    tadd.add_argument("--contact-name")
+    tadd.add_argument("--contact-phone")
+    tadd.add_argument("--contact-via")
+    tadd.add_argument("--repeat")
+    tadd.add_argument("--repeat-interval", default="1")
+    tadd.add_argument("--repeat-until")
+    tadd.add_argument("--image", action="append")
+    tadd.set_defaults(fn=tasks_add)
+
+    ts = t.add_parser("save", parents=[json_parent])
+    ts.add_argument("id")
+    ts.add_argument("text", nargs="?")
+    ts.add_argument("--desc")
+    ts.add_argument("--due")
+    ts.add_argument("--priority")
+    ts.add_argument("--cat", action="append")
+    ts.add_argument("--goal-id")
+    ts.add_argument("--goal-title")
+    ts.add_argument("--contact-name")
+    ts.add_argument("--contact-phone")
+    ts.add_argument("--contact-via")
+    ts.add_argument("--repeat")
+    ts.add_argument("--repeat-interval")
+    ts.add_argument("--repeat-until")
+    ts.add_argument("--image", action="append")
+    ts.set_defaults(fn=tasks_save)
+
+    for name, fn in (("done", tasks_done), ("undone", tasks_undone)):
+        sp = t.add_parser(name, parents=[json_parent])
+        sp.add_argument("id")
+        sp.set_defaults(fn=fn)
+    trm = t.add_parser("rm", parents=[json_parent])
+    trm.add_argument("id")
+    trm.set_defaults(fn=tasks_rm)
+
+    # habits
+    h = sub.add_parser("habits").add_subparsers(dest="cmd", required=True)
+    hl = h.add_parser("list", parents=[json_parent])
+    hl.add_argument("--date")
+    hl.add_argument("--include-deleted", action="store_true")
+    hl.set_defaults(fn=habits_list)
+
+    hadd = h.add_parser("add", parents=[json_parent])
+    hadd.add_argument("name")
+    hadd.add_argument("--score", type=int, default=1)
+    hadd.add_argument("--freq", default="daily", choices=HABIT_FREQ_TYPES)
+    hadd.add_argument("--weekdays")
+    hadd.add_argument("--monthdays")
+    hadd.add_argument("--reminder")
+    hadd.add_argument("--type", default="standard", choices=["standard", "focus"])
+    hadd.add_argument("--focus-min", type=int, default=30)
+    hadd.add_argument("--subtask", action="append")
+    hadd.add_argument("--linked-task", action="append")
+    hadd.add_argument("--req-tasks", type=int)
+    hadd.set_defaults(fn=habits_add)
+
+    hsave = h.add_parser("save", parents=[json_parent])
+    hsave.add_argument("id")
+    hsave.add_argument("--name")
+    hsave.add_argument("--score", type=int)
+    hsave.add_argument("--freq", choices=HABIT_FREQ_TYPES)
+    hsave.add_argument("--weekdays")
+    hsave.add_argument("--monthdays")
+    hsave.add_argument("--reminder")
+    hsave.add_argument("--type", choices=["standard", "focus"])
+    hsave.add_argument("--focus-min", type=int)
+    hsave.add_argument("--subtask", action="append")
+    hsave.add_argument("--linked-task", action="append")
+    hsave.add_argument("--req-tasks", type=int)
+    hsave.set_defaults(fn=habits_save)
+
+    hrm = h.add_parser("rm", parents=[json_parent])
+    hrm.add_argument("id")
+    hrm.set_defaults(fn=habits_rm)
+
+    for cname, fn in (("check", habits_check), ("uncheck", habits_uncheck), ("toggle", habits_toggle)):
+        hc = h.add_parser(cname, parents=[json_parent])
+        hc.add_argument("id")
+        hc.add_argument("--date")
+        hc.add_argument("--reason")
+        hc.set_defaults(fn=fn)
+
+    hst = h.add_parser("subtask", parents=[json_parent])
+    hst.add_argument("id")
+    hst.add_argument("subtask")
+    hst.add_argument("--date")
+    hst.set_defaults(fn=habits_subtask)
+
+    htk = h.add_parser("task", parents=[json_parent])
+    htk.add_argument("id")
+    htk.add_argument("task_id")
+    htk.add_argument("--date")
+    htk.set_defaults(fn=habits_task)
+
+    hfc = h.add_parser("focus", parents=[json_parent])
+    hfc.add_argument("id")
+    hfc.add_argument("--seconds", type=int, required=True)
+    hfc.add_argument("--date")
+    hfc.set_defaults(fn=habits_focus)
+
+    hp = h.add_parser("pause", parents=[json_parent])
+    hp.add_argument("id")
+    hp.add_argument("--start")
+    hp.add_argument("--end")
+    hp.add_argument("--reason", default="Paused")
+    hp.set_defaults(fn=habits_pause)
+
+    hr = h.add_parser("resume", parents=[json_parent])
+    hr.add_argument("id")
+    hr.set_defaults(fn=habits_resume)
+
+    hhm = h.add_parser("heatmap", parents=[json_parent])
+    hhm.add_argument("--days", type=int, default=91)
+    hhm.set_defaults(fn=habits_heatmap)
+
+    hdn = h.add_parser("dailynote", parents=[json_parent])
+    hdn.add_argument("text")
+    hdn.add_argument("--date")
+    hdn.set_defaults(fn=habits_dailynote)
+
+    # goals
+    g = sub.add_parser("goals").add_subparsers(dest="cmd", required=True)
+    gl = g.add_parser("list", parents=[json_parent])
+    gl.add_argument("--filter", default="all")
+    gl.set_defaults(fn=goals_list)
+
+    gadd = g.add_parser("add", parents=[json_parent])
+    gadd.add_argument("title")
+    gadd.add_argument("--desc", default="")
+    gadd.add_argument("--progress", type=float, default=0.0)
+    gadd.add_argument("--deadline")
+    gadd.add_argument("--category", default="Personal")
+    gadd.add_argument("--color", default="")
+    gadd.add_argument("--color-value", type=int)
+    gadd.add_argument("--note-id", action="append")
+    gadd.add_argument("--task", action="append")
+    gadd.add_argument("--new-task", action="append")
+    gadd.set_defaults(fn=goals_add)
+
+    gsave = g.add_parser("save", parents=[json_parent])
+    gsave.add_argument("id")
+    gsave.add_argument("--title")
+    gsave.add_argument("--desc")
+    gsave.add_argument("--progress", type=float)
+    gsave.add_argument("--deadline")
+    gsave.add_argument("--category")
+    gsave.add_argument("--status", choices=GOAL_STATUSES)
+    gsave.add_argument("--color")
+    gsave.add_argument("--color-value", type=int)
+    gsave.add_argument("--note-id", action="append")
+    gsave.add_argument("--task", action="append")
+    gsave.add_argument("--new-task", action="append")
+    gsave.set_defaults(fn=goals_save)
+
+    gprog = g.add_parser("progress", parents=[json_parent])
+    gprog.add_argument("id")
+    gprog.add_argument("value", type=float)
+    gprog.set_defaults(fn=goals_progress)
+
+    grm = g.add_parser("rm", parents=[json_parent])
+    grm.add_argument("id")
+    grm.set_defaults(fn=goals_rm)
+
+    # media
+    m = sub.add_parser("media").add_subparsers(dest="cmd", required=True)
+    ma = m.add_parser("add", parents=[json_parent])
+    ma.add_argument("file")
+    ma.add_argument("--kind", choices=["image", "audio"], default=None)
+    ma.set_defaults(fn=media_add)
+    m.add_parser("list", parents=[json_parent]).set_defaults(fn=media_list)
+
+    # peers
+    pr = sub.add_parser("peers").add_subparsers(dest="cmd", required=True)
+    pr.add_parser("list", parents=[json_parent]).set_defaults(fn=peers_list)
+    pa = pr.add_parser("add", parents=[json_parent])
+    pa.add_argument("host")
+    pa.set_defaults(fn=peers_add)
+    prm = pr.add_parser("rm", parents=[json_parent])
+    prm.add_argument("host")
+    prm.set_defaults(fn=peers_rm)
+
+    # sync / status / daemon / export / import
+    sub.add_parser("status", parents=[json_parent]).set_defaults(fn=cmd_status)
+    sy = sub.add_parser("sync", parents=[json_parent])
+    sy.add_argument("--peer")
+    sy.set_defaults(fn=cmd_sync)
+    whenp = sub.add_parser("when", parents=[json_parent])
+    whenp.add_argument("text")
+    whenp.set_defaults(fn=cmd_when)
+    pairp = sub.add_parser("pair", parents=[json_parent])
+    pairp.add_argument("--reset", action="store_true")
+    pairp.add_argument("--code")
+    pairp.set_defaults(fn=cmd_pair)
+    sub.add_parser("setup", parents=[json_parent],
+                   help="install the command and the sync service").set_defaults(fn=cmd_setup)
+    sub.add_parser("uninstall", parents=[json_parent],
+                   help="remove the service, command and shortcuts").set_defaults(fn=cmd_uninstall)
+    keys = sub.add_parser("shortcuts", parents=[json_parent], help="keyboard shortcuts")
+    keys.add_argument("action", choices=["status", "add", "remove", "later"])
+    keys.add_argument("--replace", action="store_true", help="take over combinations in use")
+    keys.set_defaults(fn=cmd_shortcuts)
+    netp = sub.add_parser("net", parents=[json_parent], help="internet sync (STUN + relay)")
+    netp.add_argument("--server", help="ntfy server used to find each other and as relay")
+    netp.add_argument("--off", action="store_true")
+    netp.set_defaults(fn=cmd_net)
+    sub.add_parser("daemon", parents=[json_parent]).set_defaults(fn=cmd_daemon)
+    sub.add_parser("export", parents=[json_parent]).set_defaults(fn=cmd_export)
+    imp = sub.add_parser("import", parents=[json_parent])
+    imp.add_argument("file")
+    imp.set_defaults(fn=cmd_import)
+    return p
+
+
+def main(argv=None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if not getattr(args, "fn", None):
+        parser.print_help()
+        return 2
+    cfg = load_config()
+    try:
+        result = args.fn(args, cfg)
+    except ValueError as exc:
+        _out({"ok": False, "error": str(exc)}, args.json)
+        print(f"quibbit-bridge: {exc}", file=sys.stderr)
+        return 1
+    _out(result, args.json)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

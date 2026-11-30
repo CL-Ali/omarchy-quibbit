@@ -1,0 +1,2 @@
+singleton QuibbitStore 1.0 QuibbitStore.qml
+ShortcutSheet 1.0 ShortcutSheet.qml

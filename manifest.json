@@ -1,0 +1,77 @@
+{
+  "schemaVersion": 1,
+  "id": "io.github.cl-ali.quibbit",
+  "name": "Quibbit",
+  "version": "1.0.0",
+  "author": "CL-Ali",
+  "license": "MIT",
+  "description": "Notes, tasks, habits and goals in the bar and full screen, synced with the I Can Android app over Wi-Fi, Tailscale or the internet.",
+  "kinds": [
+    "bar-widget",
+    "service"
+  ],
+  "entryPoints": {
+    "barWidget": "Quibbit.qml",
+    "service": "Service.qml"
+  },
+  "barWidget": {
+    "displayName": "Quibbit",
+    "description": "Notes, tasks, habits and goals with a full screen workspace and phone sync.",
+    "category": "Productivity",
+    "allowMultiple": false,
+    "defaultSection": "left",
+    "defaults": {
+      "cliPath": "quibbit-bridge",
+      "panelWidth": 420,
+      "maxRows": 10,
+      "icon": "󰎞",
+      "defaultTab": "today"
+    },
+    "schema": [
+      {
+        "key": "cliPath",
+        "type": "string",
+        "label": "CLI path",
+        "description": "Command that talks to Quibbit. Uses $PATH when given a bare name.",
+        "defaultValue": "quibbit-bridge"
+      },
+      {
+        "key": "panelWidth",
+        "type": "integer",
+        "label": "Panel width (px)",
+        "min": 300,
+        "max": 760,
+        "step": 20,
+        "defaultValue": 420
+      },
+      {
+        "key": "maxRows",
+        "type": "integer",
+        "label": "Rows before the list scrolls",
+        "min": 3,
+        "max": 20,
+        "step": 1,
+        "defaultValue": 10
+      },
+      {
+        "key": "icon",
+        "type": "string",
+        "label": "Bar icon glyph",
+        "defaultValue": "󰎞"
+      },
+      {
+        "key": "defaultTab",
+        "type": "string",
+        "label": "Tab to open on",
+        "options": [
+          "today",
+          "notes",
+          "tasks",
+          "habits",
+          "goals"
+        ],
+        "defaultValue": "today"
+      }
+    ]
+  }
+}
