@@ -31,6 +31,8 @@ import urllib.request
 from pathlib import Path
 from typing import Any, Callable, Iterator
 
+import quibbit_fs
+
 SALT = b"quibbit-net-v1"
 KDF_ROUNDS = 100_000
 CHUNK = 3800                      # ntfy accepts 4096 bytes per message
@@ -493,6 +495,9 @@ class Listener:
         self.stun_servers, self.api, self.local_ips = stun_servers, api, local_ips
         self.state_file, self.stop, self.log = state_file, stop, log
         self.lock = threading.Lock()
+        if state_file.exists():
+            quibbit_fs.ensure_private_dir(state_file.parent)
+            quibbit_fs.ensure_private_file(state_file)
         try:
             self.state = json.loads(state_file.read_text())
         except (OSError, ValueError):
@@ -511,8 +516,7 @@ class Listener:
 
     def _save(self) -> None:
         try:
-            self.state_file.parent.mkdir(parents=True, exist_ok=True)
-            self.state_file.write_text(json.dumps(self.state))
+            quibbit_fs.write_private_text(self.state_file, json.dumps(self.state))
         except OSError:
             pass
 

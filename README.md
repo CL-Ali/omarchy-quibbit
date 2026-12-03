@@ -71,7 +71,8 @@ Press `?` in either screen for every shortcut.
 2. Make a backup in the app: **Settings → Backup**.
 3. On the computer, run `quibbit-bridge pair` to see your pairing code.
 4. In the app, open **Settings → Sync with computer**, enter the code and tap
-   **Pair**. Both devices must be on the same Wi-Fi or Tailscale network.
+   **Pair**. Both devices must be on the same Wi-Fi or Tailscale network, or use
+   internet sync (see [Sync away from home](#sync-away-from-home-optional)).
 
 If `ufw` blocks the connection, `quibbit-bridge pair` says so. Allow your own
 network (replace the example range with yours, from `ip -4 -brief address`):

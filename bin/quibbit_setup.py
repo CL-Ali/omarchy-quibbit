@@ -14,6 +14,8 @@ import time
 from pathlib import Path
 from typing import Any
 
+import quibbit_fs
+
 PLUGIN_ID = "io.github.cl-ali.quibbit"
 SERVICE = "quibbit-bridge.service"
 APP_URL = "https://play.google.com/store/apps/details?id=com.stuckmedia.quibbit"
@@ -70,8 +72,7 @@ def _state() -> dict[str, Any]:
 
 def _save_state(**changes: Any) -> None:
     path = _state_path()
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps({**_state(), **changes}, indent=2) + "\n", encoding="utf-8")
+    quibbit_fs.write_private_text(path, json.dumps({**_state(), **changes}, indent=2) + "\n")
 
 
 def plugin_version(bridge: Path) -> str:

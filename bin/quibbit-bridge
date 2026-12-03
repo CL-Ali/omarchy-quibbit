@@ -47,6 +47,7 @@ from typing import Any
 # Writing bytecode into the plugin folder would make Omarchy reload the plugin.
 sys.dont_write_bytecode = True
 sys.path.insert(1, str(Path(__file__).resolve().parent))
+import quibbit_fs
 import quibbit_setup
 try:
     import quibbit_net
@@ -176,16 +177,25 @@ def normalize_color_pair(color_hex: Any = None, color_val: Any = None) -> tuple[
 
 # --------------------------------------------------------- storage & locking ---
 
+_MIGRATED_PERM_ROOT: Path | None = None
+
+
 def _ensure() -> None:
-    DATA.mkdir(parents=True, exist_ok=True)
-    MEDIA.mkdir(parents=True, exist_ok=True)
+    global _MIGRATED_PERM_ROOT
+    quibbit_fs.ensure_private_dir(DATA)
+    quibbit_fs.ensure_private_dir(MEDIA)
+    if _MIGRATED_PERM_ROOT != DATA:
+        quibbit_fs.tighten_tree_permissions(DATA)
+        if CONFIG.parent.exists():
+            quibbit_fs.tighten_tree_permissions(CONFIG.parent)
+        _MIGRATED_PERM_ROOT = DATA
 
 
 @contextlib.contextmanager
 def store_lock(shared: bool = False):
     _ensure()
     lock_path = DATA / ".store.lock"
-    with open(lock_path, "a+") as f:
+    with quibbit_fs.open_private_lock(lock_path) as f:
         fcntl.flock(f.fileno(), fcntl.LOCK_SH if shared else fcntl.LOCK_EX)
         try:
             yield
@@ -207,37 +217,25 @@ def _read_json(name: str, default: Any) -> Any:
 def _write_json(name: str, obj: Any) -> None:
     _ensure()
     p = DATA / f"{name}.json"
-    tmp = DATA / f".{name}.{os.getpid()}.{threading.get_ident()}.tmp"
-    tmp.write_text(json.dumps(obj, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-    tmp.replace(p)
+    quibbit_fs.write_private_text(p, json.dumps(obj, indent=2, ensure_ascii=False) + "\n")
 
 
 def load_config() -> dict[str, Any]:
     if CONFIG.exists():
+        quibbit_fs.ensure_private_dir(CONFIG.parent)
+        quibbit_fs.ensure_private_file(CONFIG)
         try:
             loaded = json.loads(CONFIG.read_text(encoding="utf-8"))
             if isinstance(loaded, dict):
                 return {**DEFAULT_CONFIG, **loaded}
         except (json.JSONDecodeError, OSError):
             pass
-    CONFIG.parent.mkdir(parents=True, exist_ok=True)
-    CONFIG.write_text(json.dumps(DEFAULT_CONFIG, indent=2) + "\n", encoding="utf-8")
-    try:
-        CONFIG.chmod(0o600)
-    except OSError:
-        pass
+    quibbit_fs.write_private_text(CONFIG, json.dumps(DEFAULT_CONFIG, indent=2) + "\n")
     return dict(DEFAULT_CONFIG)
 
 
 def save_config(cfg: dict[str, Any]) -> None:
-    CONFIG.parent.mkdir(parents=True, exist_ok=True)
-    tmp = CONFIG.with_suffix(".tmp")
-    tmp.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
-    tmp.replace(CONFIG)
-    try:
-        CONFIG.chmod(0o600)
-    except OSError:
-        pass
+    quibbit_fs.write_private_text(CONFIG, json.dumps(cfg, indent=2) + "\n")
 
 
 def get_meta() -> dict[str, Any]:
@@ -269,9 +267,7 @@ def bump_rev(reason: str = "local") -> int:
     meta["lastMutationReason"] = reason
     _write_json("meta", meta)
     rev_file = DATA / ".rev"
-    tmp = DATA / f".rev.{os.getpid()}.tmp"
-    tmp.write_text(f"{meta['rev']}\n", encoding="utf-8")
-    tmp.replace(rev_file)
+    quibbit_fs.write_private_text(rev_file, f"{meta['rev']}\n")
     with _REV_COND:
         _REV_COND.notify_all()
     return meta["rev"]
@@ -563,6 +559,7 @@ def normalize_habit_def(raw: dict[str, Any]) -> dict[str, Any]:
 
 
 def ensure_migrated() -> None:
+    _ensure()
     meta = _read_json("meta", {})
     if isinstance(meta, dict) and meta.get("schemaVersion", 0) >= 2:
         return
@@ -1980,12 +1977,15 @@ def media_add(a, cfg):
     src = Path(a.file).expanduser()
     if not src.is_file():
         return {"ok": False, "error": f"not a file: {src}"}
-    MEDIA.mkdir(parents=True, exist_ok=True)
-    digest = hashlib.sha256(src.read_bytes()).hexdigest()[:12]
+    _ensure()
+    raw = src.read_bytes()
+    digest = hashlib.sha256(raw).hexdigest()[:12]
     name = f"{digest}{src.suffix.lower()}"
     dst = MEDIA / name
     if not dst.exists():
-        shutil.copy2(src, dst)
+        quibbit_fs.write_private_bytes(dst, raw)
+    else:
+        quibbit_fs.ensure_private_file(dst)
     kind = a.kind or ("audio" if src.suffix.lower() in AUDIO_EXT else "image")
     label = src.stem.replace("[", "(").replace("]", ")")
     if kind == "audio":
@@ -1998,7 +1998,7 @@ def media_add(a, cfg):
 
 
 def media_list(_a, _cfg):
-    MEDIA.mkdir(parents=True, exist_ok=True)
+    _ensure()
     return [
         {"name": f.name, "path": str(f), "kind": "audio" if f.suffix.lower() in AUDIO_EXT else "image"}
         for f in sorted(MEDIA.iterdir())
@@ -2450,8 +2450,8 @@ def sync_with_peer(host: str, port: int, cfg: dict[str, Any], transport: str = "
         try:
             st, mbytes = _http_req(host, port, f"/api/v1/media/{urllib.parse.quote(safe)}", cfg, method="GET", timeout=10.0)
             if st == 200 and mbytes:
-                MEDIA.mkdir(parents=True, exist_ok=True)
-                (MEDIA / safe).write_bytes(mbytes)
+                _ensure()
+                quibbit_fs.write_private_bytes(MEDIA / safe, mbytes)
         except Exception:
             pass
 
@@ -2703,8 +2703,8 @@ def api_call(cfg: dict[str, Any], method: str, path: str, body: bytes,
         if method == "POST":
             if not MEDIA_NAME_RE.fullmatch(name):
                 return reply(400, {"ok": False, "error": "bad name"})
-            MEDIA.mkdir(parents=True, exist_ok=True)
-            (MEDIA / name).write_bytes(body)
+            _ensure()
+            quibbit_fs.write_private_bytes(MEDIA / name, body)
             return reply(200, {"ok": True, "name": name})
     return reply(404, {"ok": False, "error": "unknown route"})
 
@@ -2836,8 +2836,8 @@ class SyncDaemon:
     def start(self) -> None:
         ensure_migrated()
         ensure_pairing(self.cfg)
-        pid_file = DATA / "daemon.pid"
-        pid_file.write_text(f"{os.getpid()}\n", encoding="utf-8")
+        _ensure()
+        quibbit_fs.write_private_text(DATA / "daemon.pid", f"{os.getpid()}\n")
 
         handler_cls = type("QuibbitSyncHandler", (_SyncHTTPHandler,), {"cfg": self.cfg})
         self._http_server = _ThreadingHTTPServer(("0.0.0.0", self.http_port), handler_cls)
