@@ -229,6 +229,56 @@ class PermissionsTest(unittest.TestCase):
         self.assertTrue(active.exists())
         self.assertTrue(unrelated.exists())
 
+    def test_staging_record_encode_and_paste_enforce_validated_dir(self):
+        stubs = self.tmp / "stubs"
+        stubs.mkdir()
+        called = self.tmp / "called"
+        for tool, body in (
+            ("pw-record", f'#!/bin/sh\necho "pw-record $*" >> "{called}"\nprintf "wav" > "$5"\n'),
+            ("ffmpeg", f'#!/bin/sh\necho "ffmpeg $*" >> "{called}"\nprintf "ogg" > "$8"\n'),
+            ("wl-paste", f'#!/bin/sh\necho "wl-paste $*" >> "{called}"\nprintf "pngdata"\n'),
+        ):
+            p = stubs / tool
+            p.write_text(body, encoding="utf-8")
+            p.chmod(0o755)
+        env = {**self.env, "PATH": f"{stubs}:{os.environ['PATH']}"}
+
+        # 1. Symlinked .staging must fail closed before invoking tools or touching target modes.
+        data_dir = self.data_home / "quibbit-bridge"
+        data_dir.mkdir(parents=True, mode=0o700)
+        target_dir = self.tmp / "redirected_staging"
+        target_dir.mkdir(mode=0o755)
+        target_dir.chmod(0o755)
+        (data_dir / ".staging").symlink_to(target_dir)
+
+        for args in (
+            ["staging", "record", str(data_dir / ".staging" / "rec-1-1.wav")],
+            ["staging", "paste", "image/png", str(data_dir / ".staging" / "paste-1-1.png")],
+        ):
+            res = subprocess.run([sys.executable, str(BRIDGE_PATH), *args, "--json"], env=env, capture_output=True, text=True)
+            self.assertNotEqual(res.returncode, 0)
+        self.assertFalse(called.exists())
+        self.assertEqual(_mode(target_dir), 0o755)
+
+        # 2. Real .staging directory allows paste, record, and encode with 0700/0600 modes.
+        (data_dir / ".staging").unlink()
+        paste_file = data_dir / ".staging" / "paste-2-1.png"
+        wav_file = data_dir / ".staging" / "rec-2-1.wav"
+        ogg_file = data_dir / ".staging" / "rec-2-1.ogg"
+
+        p_res = subprocess.check_output(
+            [sys.executable, str(BRIDGE_PATH), "staging", "paste", "image/png", str(paste_file), "--json"],
+            env=env, text=True,
+        )
+        self.assertTrue(json.loads(p_res)["ok"])
+        subprocess.check_call([sys.executable, str(BRIDGE_PATH), "staging", "record", str(wav_file)], env=env)
+        subprocess.check_call([sys.executable, str(BRIDGE_PATH), "staging", "encode", str(wav_file), str(ogg_file)], env=env)
+
+        self.assertEqual(_mode(data_dir / ".staging"), 0o700)
+        for f in (paste_file, wav_file, ogg_file):
+            self.assertTrue(f.is_file())
+            self.assertEqual(_mode(f), 0o600)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

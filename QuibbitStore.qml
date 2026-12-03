@@ -654,10 +654,7 @@ Singleton {
     var stamp = Date.now() + "-" + Math.floor(Math.random() * 100000)
     recordingWavPath = stagingDir + "/rec-" + stamp + ".wav"
     recordingOggPath = stagingDir + "/rec-" + stamp + ".ogg"
-    recordProc.command = ["/bin/sh", "-c",
-      "umask 077 && mkdir -p -m 700 " + shQuote(dataDir) + " " + shQuote(stagingDir)
-      + " && chmod 700 " + shQuote(dataDir) + " " + shQuote(stagingDir)
-      + " && exec pw-record --rate 44100 --channels 1 " + shQuote(recordingWavPath)]
+    recordProc.command = [resolvedCliPath, "staging", "record", recordingWavPath]
     recordProc.running = true
     recordState = "recording"
     recordStartedAt = Date.now()
@@ -699,7 +696,7 @@ Singleton {
 
   function cleanupStaleStaging() {
     if (recordState !== "idle" || mediaBusy) return
-    Quickshell.execDetached(shellCommand("staging clean --json"))
+    Quickshell.execDetached([resolvedCliPath, "staging", "clean", "--json"])
   }
 
   function openMediaPath(path, audio) {
@@ -1145,10 +1142,7 @@ Singleton {
         }
         var temp = store.newStagingPath("paste", ext)
         pasteSaveProc.tempPath = temp
-        pasteSaveProc.command = ["/bin/sh", "-c",
-          "umask 077 && mkdir -p -m 700 " + store.shQuote(store.dataDir) + " " + store.shQuote(store.stagingDir)
-          + " && chmod 700 " + store.shQuote(store.dataDir) + " " + store.shQuote(store.stagingDir)
-          + " && wl-paste --type " + mime + " > " + store.shQuote(temp)]
+        pasteSaveProc.command = [store.resolvedCliPath, "staging", "paste", mime, temp, "--json"]
         pasteSaveProc.running = true
       }
     }
@@ -1260,9 +1254,7 @@ Singleton {
     repeat: false
     onTriggered: {
       if (store.recordingWavPath === "" || store.recordingOggPath === "") return
-      convertProc.command = ["/bin/sh", "-c",
-        "umask 077 && exec ffmpeg -y -i " + store.shQuote(store.recordingWavPath)
-        + " -c:a libopus -b:a 32k " + store.shQuote(store.recordingOggPath)]
+      convertProc.command = [store.resolvedCliPath, "staging", "encode", store.recordingWavPath, store.recordingOggPath]
       convertProc.running = true
     }
   }

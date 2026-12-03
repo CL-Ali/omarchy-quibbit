@@ -2002,6 +2002,17 @@ def media_add(a, cfg):
 
 
 STAGING_NAME_RE = re.compile(r"^(?:rec|paste)-\d+(?:-\d+)?\.(?:wav|ogg|png|jpg|webp)$")
+STAGING_MIME_EXT = {"image/png": "png", "image/jpeg": "jpg", "image/webp": "webp"}
+
+
+def _validated_staging_target(raw_path: str) -> Path:
+    """Ensure DATA and .staging are real 0700 dirs and target is a safe staging file."""
+    _ensure()
+    staging = quibbit_fs.ensure_private_dir(DATA / ".staging")
+    p = Path(raw_path)
+    if p.is_symlink() or not STAGING_NAME_RE.fullmatch(p.name) or p.parent != staging:
+        raise ValueError(f"invalid staging path: {raw_path}")
+    return staging / p.name
 
 
 def _open_staging_paths(staging: Path) -> set[Path]:
@@ -2061,7 +2072,29 @@ def clean_staging(min_age_seconds: float = 0.0) -> dict[str, Any]:
 
 
 def cmd_staging(a, _cfg):
-    return clean_staging(min_age_seconds=max(0.0, float(getattr(a, "min_age", 2.0))))
+    if a.cmd == "clean":
+        return clean_staging(min_age_seconds=max(0.0, float(getattr(a, "min_age", 2.0))))
+    if a.cmd == "paste":
+        if a.mime not in STAGING_MIME_EXT:
+            raise ValueError(f"unsupported clipboard mime type: {a.mime}")
+        target = _validated_staging_target(a.file)
+        proc = subprocess.run(["wl-paste", "--type", a.mime], capture_output=True, check=False)
+        if proc.returncode != 0 or not proc.stdout:
+            raise ValueError("could not read clipboard image")
+        quibbit_fs.write_private_bytes(target, proc.stdout)
+        return {"ok": True, "path": str(target)}
+    if a.cmd == "record":
+        target = _validated_staging_target(a.file)
+        os.umask(0o077)
+        os.execvp("pw-record", ["pw-record", "--rate", "44100", "--channels", "1", str(target)])
+    if a.cmd == "encode":
+        wav = _validated_staging_target(a.wav)
+        ogg = _validated_staging_target(a.ogg)
+        if not wav.is_file() or wav.is_symlink():
+            raise ValueError(f"missing staging audio: {wav}")
+        os.umask(0o077)
+        os.execvp("ffmpeg", ["ffmpeg", "-y", "-i", str(wav), "-c:a", "libopus", "-b:a", "32k", str(ogg)])
+    raise ValueError(f"unknown staging command: {a.cmd}")
 
 
 def media_list(_a, _cfg):
@@ -3549,6 +3582,17 @@ def build_parser() -> argparse.ArgumentParser:
     stc = st.add_parser("clean", parents=[json_parent])
     stc.add_argument("--min-age", type=float, default=2.0)
     stc.set_defaults(fn=cmd_staging)
+    strc = st.add_parser("record", parents=[json_parent])
+    strc.add_argument("file")
+    strc.set_defaults(fn=cmd_staging)
+    sten = st.add_parser("encode", parents=[json_parent])
+    sten.add_argument("wav")
+    sten.add_argument("ogg")
+    sten.set_defaults(fn=cmd_staging)
+    stps = st.add_parser("paste", parents=[json_parent])
+    stps.add_argument("mime")
+    stps.add_argument("file")
+    stps.set_defaults(fn=cmd_staging)
 
     # peers
     pr = sub.add_parser("peers").add_subparsers(dest="cmd", required=True)
