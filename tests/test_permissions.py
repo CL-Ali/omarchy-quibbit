@@ -140,45 +140,57 @@ class PermissionsTest(unittest.TestCase):
         for path in files:
             self.assertEqual(_mode(path), 0o600, f"file not tightened: {path} -> {oct(_mode(path))}")
 
-    def test_symlinked_data_and_media_dirs_are_migrated_and_file_symlinks_rejected(self):
-        real_data = self.tmp / "external_data"
-        real_media = self.tmp / "external_media"
-        real_data.mkdir(mode=0o755)
-        real_media.mkdir(mode=0o755)
-        real_data.chmod(0o755)
-        real_media.chmod(0o755)
-
-        (real_data / "meta.json").write_text(json.dumps({"schemaVersion": 2, "deviceId": "d1", "deviceName": "h", "rev": 2}))
-        (real_data / "meta.json").chmod(0o644)
-        (real_data / "notes.json").write_text(json.dumps([{"id": "n1", "title": "T", "content": "Secret", "updatedAt": "2026-12-01T00:00:00Z"}]))
-        (real_data / "notes.json").chmod(0o644)
-        (real_media / "pic.png").write_bytes(b"img")
-        (real_media / "pic.png").chmod(0o644)
+    def test_symlinked_data_and_media_dirs_are_refused_without_touching_target(self):
+        # 1. Symlinked DATA root must be refused and target permissions left untouched.
+        shared_dir = self.tmp / "shared_library"
+        shared_dir.mkdir(mode=0o755)
+        shared_dir.chmod(0o755)
+        script = shared_dir / "tool.sh"
+        script.write_text("#!/bin/sh\necho ok\n", encoding="utf-8")
+        script.chmod(0o755)
+        (shared_dir / "notes.json").write_text("[]", encoding="utf-8")
+        (shared_dir / "notes.json").chmod(0o644)
 
         self.data_home.mkdir(parents=True, exist_ok=True)
         data_link = self.data_home / "quibbit-bridge"
-        data_link.symlink_to(real_data)
-        (real_data / "media").symlink_to(real_media)
+        data_link.symlink_to(shared_dir)
 
-        # Outside file symlink inside media must be skipped/rejected on live reads.
+        proc = subprocess.run(
+            [sys.executable, str(BRIDGE_PATH), "notes", "list", "--json"],
+            env=self.env, capture_output=True, text=True,
+        )
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertEqual(_mode(shared_dir), 0o755)
+        self.assertEqual(_mode(script), 0o755)
+        self.assertEqual(_mode(shared_dir / "notes.json"), 0o644)
+
+        # 2. Symlinked MEDIA subdir inside real DATA must also be refused.
+        data_link.unlink()
+        data_link.mkdir(mode=0o700)
+        (data_link / "media").symlink_to(shared_dir)
+        proc2 = subprocess.run(
+            [sys.executable, str(BRIDGE_PATH), "media", "list", "--json"],
+            env=self.env, capture_output=True, text=True,
+        )
+        self.assertNotEqual(proc2.returncode, 0)
+        self.assertEqual(_mode(shared_dir), 0o755)
+        self.assertEqual(_mode(script), 0o755)
+
+        # 3. Real DATA & MEDIA skip/refuse file symlinks inside MEDIA.
+        (data_link / "media").unlink()
+        (data_link / "media").mkdir(mode=0o700)
         outside = self.tmp / "outside.txt"
         outside.write_text("do-not-leak", encoding="utf-8")
         outside.chmod(0o644)
-        (real_media / "leak.txt").symlink_to(outside)
-
-        notes = self.run_cli("notes", "list")
-        self.assertEqual(len(notes), 1)
-        self.assertEqual(_mode(real_data), 0o700)
-        self.assertEqual(_mode(real_media), 0o700)
-        self.assertEqual(_mode(real_data / "meta.json"), 0o600)
-        self.assertEqual(_mode(real_data / "notes.json"), 0o600)
-        self.assertEqual(_mode(real_media / "pic.png"), 0o600)
-        self.assertEqual(_mode(outside), 0o644)
+        (data_link / "media" / "leak.txt").symlink_to(outside)
+        (data_link / "media" / "pic.png").write_bytes(b"img")
+        (data_link / "media" / "pic.png").chmod(0o644)
 
         media = self.run_cli("media", "list")
         self.assertEqual([m["name"] for m in media], ["pic.png"])
+        self.assertEqual(_mode(data_link / "media" / "pic.png"), 0o600)
+        self.assertEqual(_mode(outside), 0o644)
 
-        # Verify API GET refuses symlinked media file and stale staging cleanup works.
         import importlib.machinery
         import importlib.util
         loader = importlib.machinery.SourceFileLoader("quibbit_bridge_perm", str(BRIDGE_PATH))
@@ -194,6 +206,28 @@ class PermissionsTest(unittest.TestCase):
         status_ok, raw = mod.api_call({}, "GET", "/api/v1/media/pic.png", b"", "test")
         self.assertEqual(status_ok, 200)
         self.assertEqual(raw, b"img")
+
+    def test_staging_clean_preserves_open_and_unrelated_files(self):
+        staging = self.data_home / "quibbit-bridge" / ".staging"
+        staging.mkdir(parents=True, mode=0o700)
+        orphaned = staging / "rec-1000-1.wav"
+        orphaned.write_bytes(b"stale")
+        orphaned.chmod(0o600)
+        active = staging / "rec-1000-2.wav"
+        active.write_bytes(b"recording")
+        active.chmod(0o600)
+        unrelated = staging / "keep-me.txt"
+        unrelated.write_text("unrelated", encoding="utf-8")
+        unrelated.chmod(0o600)
+
+        with open(active, "rb"):
+            res = self.run_cli("staging", "clean", "--min-age", "0")
+
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["removed"], 1)
+        self.assertFalse(orphaned.exists())
+        self.assertTrue(active.exists())
+        self.assertTrue(unrelated.exists())
 
 
 if __name__ == "__main__":

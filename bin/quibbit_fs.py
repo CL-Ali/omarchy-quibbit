@@ -11,25 +11,28 @@ DIR_MODE = 0o700
 FILE_MODE = 0o600
 
 
-def _resolve_owned_dir(path: Path) -> Path:
-    """Resolve a directory (following a root symlink only if owned by this user)."""
-    st = path.stat()
+def _require_real_owned_dir(path: Path) -> None:
+    """Verify an existing path is a real, non-symlink directory owned by this user."""
+    st = path.lstat()
+    if stat.S_ISLNK(st.st_mode):
+        raise PermissionError(f"refusing symlinked directory: {path}")
     if not stat.S_ISDIR(st.st_mode):
         raise NotADirectoryError(f"not a directory: {path}")
     if st.st_uid != os.getuid():
         raise PermissionError(f"refusing directory not owned by current user: {path}")
-    return path.resolve(strict=True)
 
 
 def ensure_private_dir(path: Path, mode: int = DIR_MODE) -> Path:
-    """Create a directory if missing and enforce restrictive permissions."""
-    if not path.exists() and not path.is_symlink():
+    """Create a real directory if missing and enforce restrictive permissions."""
+    if path.is_symlink():
+        raise PermissionError(f"refusing symlinked directory: {path}")
+    if not path.exists():
         path.mkdir(mode=mode, parents=True, exist_ok=True)
-    target = _resolve_owned_dir(path)
-    st = target.lstat()
+    _require_real_owned_dir(path)
+    st = path.lstat()
     if stat.S_IMODE(st.st_mode) != mode:
-        os.chmod(target, mode)
-    return target
+        os.chmod(path, mode)
+    return path
 
 
 def ensure_private_file(path: Path, mode: int = FILE_MODE) -> None:
@@ -60,13 +63,14 @@ def open_private_lock(path: Path, mode: int = FILE_MODE):
 
 
 def read_private_bytes(path: Path) -> bytes:
-    """Read a non-symlink regular file without following symlinks."""
+    """Read a non-symlink regular file inside a non-symlink directory."""
+    _require_real_owned_dir(path.parent)
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
     fd = os.open(path, flags)
     try:
         st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode):
-            raise OSError(f"not a regular file: {path}")
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid():
+            raise PermissionError(f"invalid regular file: {path}")
         with os.fdopen(fd, "rb") as handle:
             return handle.read()
     except Exception:
@@ -81,9 +85,11 @@ def read_private_text(path: Path, encoding: str = "utf-8") -> str:
 
 
 def write_private_bytes(path: Path, data: bytes, mode: int = FILE_MODE) -> None:
-    """Atomically write bytes to a file created with restrictive permissions."""
+    """Atomically write bytes to a non-symlink file created with restrictive permissions."""
     parent = ensure_private_dir(path.parent)
     target = parent / path.name
+    if target.is_symlink():
+        raise PermissionError(f"refusing symlinked target file: {target}")
     fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=parent)
     try:
         os.fchmod(fd, mode)
@@ -98,18 +104,18 @@ def write_private_bytes(path: Path, data: bytes, mode: int = FILE_MODE) -> None:
 
 
 def write_private_text(path: Path, text: str, mode: int = FILE_MODE) -> None:
-    """Atomically write UTF-8 text to a file created with restrictive permissions."""
+    """Atomically write UTF-8 text to a non-symlink file created with restrictive permissions."""
     write_private_bytes(path, text.encode("utf-8"), mode=mode)
 
 
 def tighten_tree_permissions(root: Path, dir_mode: int = DIR_MODE, file_mode: int = FILE_MODE) -> None:
-    """Migrate an existing directory tree so directories are 0700 and files 0600."""
+    """Migrate a real Quibbit directory tree so directories are 0700 and files 0600."""
     try:
-        target = _resolve_owned_dir(root)
+        _require_real_owned_dir(root)
     except OSError:
         return
-    ensure_private_dir(target, dir_mode)
-    for dirpath, dirnames, filenames in os.walk(target, followlinks=False):
+    ensure_private_dir(root, dir_mode)
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
         base = Path(dirpath)
         for dirname in dirnames:
             dpath = base / dirname

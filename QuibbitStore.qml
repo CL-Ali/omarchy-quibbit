@@ -65,6 +65,8 @@ Singleton {
   property string recordState: "idle"     // idle | recording | processing
   property double recordStartedAt: 0
   property int recordElapsed: 0
+  property string recordingWavPath: ""
+  property string recordingOggPath: ""
 
   signal mediaInserted(string markdown, bool autoSave)
   signal mediaAdded(string path, string kind)
@@ -641,14 +643,21 @@ Singleton {
     mediaAddProc.running = true
   }
 
+  function newStagingPath(prefix, ext) {
+    var nonce = Math.floor(Math.random() * 100000)
+    return stagingDir + "/" + prefix + "-" + Date.now() + "-" + nonce + "." + ext
+  }
+
   function startRecording() {
     if (recordState !== "idle" || mediaBusy) return
     mediaError = ""
-    var wav = stagingDir + "/rec.wav"
+    var stamp = Date.now() + "-" + Math.floor(Math.random() * 100000)
+    recordingWavPath = stagingDir + "/rec-" + stamp + ".wav"
+    recordingOggPath = stagingDir + "/rec-" + stamp + ".ogg"
     recordProc.command = ["/bin/sh", "-c",
       "umask 077 && mkdir -p -m 700 " + shQuote(dataDir) + " " + shQuote(stagingDir)
       + " && chmod 700 " + shQuote(dataDir) + " " + shQuote(stagingDir)
-      + " && exec pw-record --rate 44100 --channels 1 " + shQuote(wav)]
+      + " && exec pw-record --rate 44100 --channels 1 " + shQuote(recordingWavPath)]
     recordProc.running = true
     recordState = "recording"
     recordStartedAt = Date.now()
@@ -675,17 +684,22 @@ Singleton {
 
   function cleanupTemp(path) {
     var v = String(path || "").trim()
-    if (v === "") return
-    Quickshell.execDetached(["rm", "-f", v])
+    if (v === "" || v.indexOf(stagingDir + "/") !== 0) return
+    Quickshell.execDetached(["rm", "-f", "--", v])
   }
 
   function cleanupRecordingFiles() {
-    Quickshell.execDetached(["rm", "-f", stagingDir + "/rec.wav", stagingDir + "/rec.ogg"])
+    var targets = []
+    if (recordingWavPath !== "") targets.push(recordingWavPath)
+    if (recordingOggPath !== "") targets.push(recordingOggPath)
+    recordingWavPath = ""
+    recordingOggPath = ""
+    if (targets.length > 0) Quickshell.execDetached(["rm", "-f", "--"].concat(targets))
   }
 
   function cleanupStaleStaging() {
-    Quickshell.execDetached(["/bin/sh", "-c",
-      "rm -rf " + shQuote(stagingDir) + " /tmp/quibbit-rec.wav /tmp/quibbit-rec.ogg /tmp/quibbit-paste-*"])
+    if (recordState !== "idle" || mediaBusy) return
+    Quickshell.execDetached(shellCommand("staging clean --json"))
   }
 
   function openMediaPath(path, audio) {
@@ -932,7 +946,7 @@ Singleton {
   }
 
   Component.onCompleted: {
-    store.cleanupStaleStaging()
+    Qt.callLater(function() { store.cleanupStaleStaging() })
     store.refreshAll()
   }
 
@@ -1129,7 +1143,7 @@ Singleton {
           store.runClipboardText()
           return
         }
-        var temp = store.stagingDir + "/paste-" + Date.now() + "." + ext
+        var temp = store.newStagingPath("paste", ext)
         pasteSaveProc.tempPath = temp
         pasteSaveProc.command = ["/bin/sh", "-c",
           "umask 077 && mkdir -p -m 700 " + store.shQuote(store.dataDir) + " " + store.shQuote(store.stagingDir)
@@ -1230,9 +1244,8 @@ Singleton {
   Process {
     id: convertProc
     onExited: function(code) {
-      if (code === 0) {
-        var ogg = store.stagingDir + "/rec.ogg"
-        store.runMediaAdd(ogg, "audio", ogg)
+      if (code === 0 && store.recordingOggPath !== "") {
+        store.runMediaAdd(store.recordingOggPath, "audio", store.recordingOggPath)
       } else {
         store.recordState = "idle"
         store.mediaError = "Audio encoding failed"
@@ -1246,10 +1259,10 @@ Singleton {
     interval: 250
     repeat: false
     onTriggered: {
-      var wav = store.stagingDir + "/rec.wav"
-      var ogg = store.stagingDir + "/rec.ogg"
+      if (store.recordingWavPath === "" || store.recordingOggPath === "") return
       convertProc.command = ["/bin/sh", "-c",
-        "umask 077 && exec ffmpeg -y -i " + store.shQuote(wav) + " -c:a libopus -b:a 32k " + store.shQuote(ogg)]
+        "umask 077 && exec ffmpeg -y -i " + store.shQuote(store.recordingWavPath)
+        + " -c:a libopus -b:a 32k " + store.shQuote(store.recordingOggPath)]
       convertProc.running = true
     }
   }
