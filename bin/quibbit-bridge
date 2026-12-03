@@ -186,7 +186,8 @@ def _ensure() -> None:
     quibbit_fs.ensure_private_dir(MEDIA)
     if _MIGRATED_PERM_ROOT != DATA:
         quibbit_fs.tighten_tree_permissions(DATA)
-        if CONFIG.parent.exists():
+        quibbit_fs.tighten_tree_permissions(MEDIA)
+        if CONFIG.parent.exists() or CONFIG.parent.is_symlink():
             quibbit_fs.tighten_tree_permissions(CONFIG.parent)
         _MIGRATED_PERM_ROOT = DATA
 
@@ -206,10 +207,10 @@ def store_lock(shared: bool = False):
 def _read_json(name: str, default: Any) -> Any:
     _ensure()
     p = DATA / f"{name}.json"
-    if not p.exists():
+    if not p.exists() or p.is_symlink():
         return default
     try:
-        return json.loads(p.read_text(encoding="utf-8"))
+        return json.loads(quibbit_fs.read_private_text(p))
     except (json.JSONDecodeError, OSError):
         return default
 
@@ -221,11 +222,11 @@ def _write_json(name: str, obj: Any) -> None:
 
 
 def load_config() -> dict[str, Any]:
-    if CONFIG.exists():
+    if CONFIG.exists() and not CONFIG.is_symlink():
         quibbit_fs.ensure_private_dir(CONFIG.parent)
         quibbit_fs.ensure_private_file(CONFIG)
         try:
-            loaded = json.loads(CONFIG.read_text(encoding="utf-8"))
+            loaded = json.loads(quibbit_fs.read_private_text(CONFIG))
             if isinstance(loaded, dict):
                 return {**DEFAULT_CONFIG, **loaded}
         except (json.JSONDecodeError, OSError):
@@ -2002,7 +2003,7 @@ def media_list(_a, _cfg):
     return [
         {"name": f.name, "path": str(f), "kind": "audio" if f.suffix.lower() in AUDIO_EXT else "image"}
         for f in sorted(MEDIA.iterdir())
-        if f.is_file()
+        if f.is_file() and not f.is_symlink()
     ]
 
 
@@ -2459,9 +2460,9 @@ def sync_with_peer(host: str, port: int, cfg: dict[str, Any], transport: str = "
     for mname in remote_resp.get("neededMedia", []) if isinstance(remote_resp, dict) else []:
         safe = Path(mname).name
         p = MEDIA / safe
-        if safe and p.is_file():
+        if safe and not p.is_symlink() and p.is_file():
             try:
-                _http_req(host, port, f"/api/v1/media/{urllib.parse.quote(safe)}", cfg, method="POST", body=p.read_bytes(), timeout=10.0)
+                _http_req(host, port, f"/api/v1/media/{urllib.parse.quote(safe)}", cfg, method="POST", body=quibbit_fs.read_private_bytes(p), timeout=10.0)
             except Exception:
                 pass
 
@@ -2696,10 +2697,11 @@ def api_call(cfg: dict[str, Any], method: str, path: str, body: bytes,
     if path.startswith("/api/v1/media/"):
         name = Path(urllib.parse.unquote(path[len("/api/v1/media/"):])).name
         if method == "GET":
+            _ensure()
             f = MEDIA / name
-            if not name or not f.is_file():
+            if not name or f.is_symlink() or not f.is_file():
                 return reply(404, {"ok": False, "error": "not found"})
-            return 200, f.read_bytes()
+            return 200, quibbit_fs.read_private_bytes(f)
         if method == "POST":
             if not MEDIA_NAME_RE.fullmatch(name):
                 return reply(400, {"ok": False, "error": "bad name"})
@@ -2837,6 +2839,13 @@ class SyncDaemon:
         ensure_migrated()
         ensure_pairing(self.cfg)
         _ensure()
+        staging = DATA / ".staging"
+        if staging.is_dir() and not staging.is_symlink():
+            cutoff = time.time() - 3600
+            for item in staging.iterdir():
+                with contextlib.suppress(OSError):
+                    if item.lstat().st_mtime < cutoff and not item.is_dir():
+                        item.unlink()
         quibbit_fs.write_private_text(DATA / "daemon.pid", f"{os.getpid()}\n")
 
         handler_cls = type("QuibbitSyncHandler", (_SyncHTTPHandler,), {"cfg": self.cfg})

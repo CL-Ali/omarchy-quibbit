@@ -12,6 +12,7 @@ Singleton {
   property string cliPath: "quibbit-bridge"
   readonly property string homeDir: Quickshell.env("HOME") || ""
   readonly property string dataDir: (Quickshell.env("XDG_DATA_HOME") || (homeDir + "/.local/share")) + "/quibbit-bridge"
+  readonly property string stagingDir: dataDir + "/.staging"
 
   readonly property string resolvedCliPath: {
     var path = String(cliPath || "quibbit-bridge").trim()
@@ -643,7 +644,11 @@ Singleton {
   function startRecording() {
     if (recordState !== "idle" || mediaBusy) return
     mediaError = ""
-    recordProc.command = ["pw-record", "--rate", "44100", "--channels", "1", "/tmp/quibbit-rec.wav"]
+    var wav = stagingDir + "/rec.wav"
+    recordProc.command = ["/bin/sh", "-c",
+      "umask 077 && mkdir -p -m 700 " + shQuote(dataDir) + " " + shQuote(stagingDir)
+      + " && chmod 700 " + shQuote(dataDir) + " " + shQuote(stagingDir)
+      + " && exec pw-record --rate 44100 --channels 1 " + shQuote(wav)]
     recordProc.running = true
     recordState = "recording"
     recordStartedAt = Date.now()
@@ -671,13 +676,16 @@ Singleton {
   function cleanupTemp(path) {
     var v = String(path || "").trim()
     if (v === "") return
-    cleanupProc.command = ["/bin/sh", "-c", "rm -f " + shQuote(v)]
-    if (!cleanupProc.running) cleanupProc.running = true
+    Quickshell.execDetached(["rm", "-f", v])
   }
 
   function cleanupRecordingFiles() {
-    cleanupProc.command = ["/bin/sh", "-c", "rm -f /tmp/quibbit-rec.wav /tmp/quibbit-rec.ogg"]
-    if (!cleanupProc.running) cleanupProc.running = true
+    Quickshell.execDetached(["rm", "-f", stagingDir + "/rec.wav", stagingDir + "/rec.ogg"])
+  }
+
+  function cleanupStaleStaging() {
+    Quickshell.execDetached(["/bin/sh", "-c",
+      "rm -rf " + shQuote(stagingDir) + " /tmp/quibbit-rec.wav /tmp/quibbit-rec.ogg /tmp/quibbit-paste-*"])
   }
 
   function openMediaPath(path, audio) {
@@ -923,7 +931,10 @@ Singleton {
     onLoaded: store.refreshAll()
   }
 
-  Component.onCompleted: store.refreshAll()
+  Component.onCompleted: {
+    store.cleanupStaleStaging()
+    store.refreshAll()
+  }
 
   // ---- Child Processes ----
   Process {
@@ -1118,9 +1129,12 @@ Singleton {
           store.runClipboardText()
           return
         }
-        var temp = "/tmp/quibbit-paste-" + Date.now() + "." + ext
+        var temp = store.stagingDir + "/paste-" + Date.now() + "." + ext
         pasteSaveProc.tempPath = temp
-        pasteSaveProc.command = ["/bin/sh", "-c", "wl-paste --type " + mime + " > " + store.shQuote(temp)]
+        pasteSaveProc.command = ["/bin/sh", "-c",
+          "umask 077 && mkdir -p -m 700 " + store.shQuote(store.dataDir) + " " + store.shQuote(store.stagingDir)
+          + " && chmod 700 " + store.shQuote(store.dataDir) + " " + store.shQuote(store.stagingDir)
+          + " && wl-paste --type " + mime + " > " + store.shQuote(temp)]
         pasteSaveProc.running = true
       }
     }
@@ -1216,8 +1230,10 @@ Singleton {
   Process {
     id: convertProc
     onExited: function(code) {
-      if (code === 0) store.runMediaAdd("/tmp/quibbit-rec.ogg", "audio", "/tmp/quibbit-rec.ogg")
-      else {
+      if (code === 0) {
+        var ogg = store.stagingDir + "/rec.ogg"
+        store.runMediaAdd(ogg, "audio", ogg)
+      } else {
         store.recordState = "idle"
         store.mediaError = "Audio encoding failed"
         store.cleanupRecordingFiles()
@@ -1225,14 +1241,15 @@ Singleton {
     }
   }
 
-  Process { id: cleanupProc }
-
   Timer {
     id: convertDelay
     interval: 250
     repeat: false
     onTriggered: {
-      convertProc.command = ["ffmpeg", "-y", "-i", "/tmp/quibbit-rec.wav", "-c:a", "libopus", "-b:a", "32k", "/tmp/quibbit-rec.ogg"]
+      var wav = store.stagingDir + "/rec.wav"
+      var ogg = store.stagingDir + "/rec.ogg"
+      convertProc.command = ["/bin/sh", "-c",
+        "umask 077 && exec ffmpeg -y -i " + store.shQuote(wav) + " -c:a libopus -b:a 32k " + store.shQuote(ogg)]
       convertProc.running = true
     }
   }

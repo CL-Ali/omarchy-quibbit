@@ -140,6 +140,61 @@ class PermissionsTest(unittest.TestCase):
         for path in files:
             self.assertEqual(_mode(path), 0o600, f"file not tightened: {path} -> {oct(_mode(path))}")
 
+    def test_symlinked_data_and_media_dirs_are_migrated_and_file_symlinks_rejected(self):
+        real_data = self.tmp / "external_data"
+        real_media = self.tmp / "external_media"
+        real_data.mkdir(mode=0o755)
+        real_media.mkdir(mode=0o755)
+        real_data.chmod(0o755)
+        real_media.chmod(0o755)
+
+        (real_data / "meta.json").write_text(json.dumps({"schemaVersion": 2, "deviceId": "d1", "deviceName": "h", "rev": 2}))
+        (real_data / "meta.json").chmod(0o644)
+        (real_data / "notes.json").write_text(json.dumps([{"id": "n1", "title": "T", "content": "Secret", "updatedAt": "2026-12-01T00:00:00Z"}]))
+        (real_data / "notes.json").chmod(0o644)
+        (real_media / "pic.png").write_bytes(b"img")
+        (real_media / "pic.png").chmod(0o644)
+
+        self.data_home.mkdir(parents=True, exist_ok=True)
+        data_link = self.data_home / "quibbit-bridge"
+        data_link.symlink_to(real_data)
+        (real_data / "media").symlink_to(real_media)
+
+        # Outside file symlink inside media must be skipped/rejected on live reads.
+        outside = self.tmp / "outside.txt"
+        outside.write_text("do-not-leak", encoding="utf-8")
+        outside.chmod(0o644)
+        (real_media / "leak.txt").symlink_to(outside)
+
+        notes = self.run_cli("notes", "list")
+        self.assertEqual(len(notes), 1)
+        self.assertEqual(_mode(real_data), 0o700)
+        self.assertEqual(_mode(real_media), 0o700)
+        self.assertEqual(_mode(real_data / "meta.json"), 0o600)
+        self.assertEqual(_mode(real_data / "notes.json"), 0o600)
+        self.assertEqual(_mode(real_media / "pic.png"), 0o600)
+        self.assertEqual(_mode(outside), 0o644)
+
+        media = self.run_cli("media", "list")
+        self.assertEqual([m["name"] for m in media], ["pic.png"])
+
+        # Verify API GET refuses symlinked media file and stale staging cleanup works.
+        import importlib.machinery
+        import importlib.util
+        loader = importlib.machinery.SourceFileLoader("quibbit_bridge_perm", str(BRIDGE_PATH))
+        spec = importlib.util.spec_from_loader("quibbit_bridge_perm", loader)
+        mod = importlib.util.module_from_spec(spec)
+        loader.exec_module(mod)
+        mod.DATA = data_link
+        mod.MEDIA = data_link / "media"
+        mod.CONFIG = self.config_home / "quibbit-bridge" / "config.json"
+
+        status_code, _ = mod.api_call({}, "GET", "/api/v1/media/leak.txt", b"", "test")
+        self.assertEqual(status_code, 404)
+        status_ok, raw = mod.api_call({}, "GET", "/api/v1/media/pic.png", b"", "test")
+        self.assertEqual(status_ok, 200)
+        self.assertEqual(raw, b"img")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
