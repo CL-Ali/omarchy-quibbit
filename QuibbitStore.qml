@@ -608,7 +608,7 @@ Singleton {
   function handlePaste() {
     if (mediaBusy) return
     mediaError = ""
-    pasteTypesProc.command = ["/bin/sh", "-c", "wl-paste --list-types"]
+    pasteTypesProc.command = ["timeout", "3", "wl-paste", "--list-types"]
     pasteTypesProc.running = true
   }
 
@@ -1125,40 +1125,67 @@ Singleton {
 
   Process {
     id: pasteTypesProc
+    property string lastOut: ""
     stdout: StdioCollector {
       waitForEnd: true
-      onStreamFinished: {
-        var types = String(text || "").split("\n")
-        var mime = "", ext = ""
-        for (var i = 0; i < types.length; i++) {
-          var t = types[i].trim()
-          if (t === "image/png") { mime = "image/png"; ext = "png"; break }
-          if (t === "image/jpeg" && mime === "") { mime = "image/jpeg"; ext = "jpg" }
-          if (t === "image/webp" && mime === "") { mime = "image/webp"; ext = "webp" }
-        }
-        if (mime === "") {
-          store.runClipboardText()
-          return
-        }
-        var temp = store.newStagingPath("paste", ext)
-        pasteSaveProc.tempPath = temp
-        pasteSaveProc.command = [store.resolvedCliPath, "staging", "paste", mime, temp, "--json"]
-        pasteSaveProc.running = true
+      onStreamFinished: pasteTypesProc.lastOut = text
+    }
+    onExited: function(code) {
+      var raw = pasteTypesProc.lastOut
+      pasteTypesProc.lastOut = ""
+      if (code !== 0) {
+        if (code === 124) store.mediaError = "Clipboard read timed out"
+        return
       }
+      var types = String(raw || "").split("\n")
+      var mime = "", ext = ""
+      for (var i = 0; i < types.length; i++) {
+        var t = types[i].trim()
+        if (t === "image/png") { mime = "image/png"; ext = "png"; break }
+        if (t === "image/jpeg" && mime === "") { mime = "image/jpeg"; ext = "jpg" }
+        if (t === "image/webp" && mime === "") { mime = "image/webp"; ext = "webp" }
+      }
+      if (mime === "") {
+        store.runClipboardText()
+        return
+      }
+      var temp = store.newStagingPath("paste", ext)
+      store.mediaBusy = true
+      pasteSaveProc.tempPath = temp
+      pasteSaveProc.lastOut = ""
+      pasteSaveProc.command = [
+        store.resolvedCliPath, "staging", "paste", mime, temp,
+        "--max-bytes", "10485760", "--timeout", "5", "--json"
+      ]
+      pasteSaveProc.running = true
     }
   }
 
   Process {
     id: pasteSaveProc
     property string tempPath: ""
+    property string lastOut: ""
+    stdout: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: pasteSaveProc.lastOut = text
+    }
     onExited: function(code) {
+      var errMsg = ""
+      if (pasteSaveProc.lastOut !== "") {
+        try {
+          var parsed = JSON.parse(String(pasteSaveProc.lastOut || "").trim())
+          if (parsed && parsed.error) errMsg = String(parsed.error)
+        } catch (e) {}
+      }
       if (code === 0 && pasteSaveProc.tempPath !== "") {
         store.runMediaAdd(pasteSaveProc.tempPath, "image", pasteSaveProc.tempPath)
       } else {
-        store.mediaError = "Could not read clipboard image"
+        store.mediaBusy = false
+        store.mediaError = errMsg !== "" ? errMsg : "Could not read clipboard image"
         store.cleanupTemp(pasteSaveProc.tempPath)
       }
       pasteSaveProc.tempPath = ""
+      pasteSaveProc.lastOut = ""
     }
   }
 

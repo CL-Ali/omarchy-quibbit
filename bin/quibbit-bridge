@@ -30,12 +30,14 @@ import json
 import os
 import re
 import secrets
+import select
 import shutil
 import socket
 import socketserver
 import stat
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.error
@@ -2003,6 +2005,8 @@ def media_add(a, cfg):
 
 STAGING_NAME_RE = re.compile(r"^(?:rec|paste)-\d+(?:-\d+)?\.(?:wav|ogg|png|jpg|webp)$")
 STAGING_MIME_EXT = {"image/png": "png", "image/jpeg": "jpg", "image/webp": "webp"}
+MAX_PASTE_BYTES = 10 * 1024 * 1024
+PASTE_TIMEOUT_SEC = 5.0
 
 
 def _validated_staging_target(raw_path: str) -> Path:
@@ -2013,6 +2017,70 @@ def _validated_staging_target(raw_path: str) -> Path:
     if p.is_symlink() or not STAGING_NAME_RE.fullmatch(p.name) or p.parent != staging:
         raise ValueError(f"invalid staging path: {raw_path}")
     return staging / p.name
+
+
+def _write_bounded_stream_to_private_file(
+    cmd: list[str], target: Path, max_bytes: int, timeout: float
+) -> int:
+    """Stream command stdout into a 0600 file with strict byte cap and wall-clock deadline."""
+    parent = quibbit_fs.ensure_private_dir(target.parent)
+    dest = parent / target.name
+    if dest.is_symlink():
+        raise PermissionError(f"refusing symlinked target file: {dest}")
+
+    deadline = time.monotonic() + timeout
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".tmp", dir=parent)
+    tmp_closed = False
+    promoted = False
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    total = 0
+    try:
+        os.fchmod(fd, quibbit_fs.FILE_MODE)
+        assert proc.stdout is not None
+        out_fd = proc.stdout.fileno()
+        os.set_blocking(out_fd, False)
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError(f"Clipboard read exceeded {timeout:g}s deadline")
+            ready, _, _ = select.select([out_fd], [], [], remaining)
+            if not ready:
+                raise TimeoutError(f"Clipboard read exceeded {timeout:g}s deadline")
+            try:
+                chunk = os.read(out_fd, 65536)
+            except BlockingIOError:
+                continue
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_bytes:
+                raise ValueError(f"Clipboard image exceeds {max_bytes} byte limit")
+            view = memoryview(chunk)
+            while view:
+                written = os.write(fd, view)
+                view = view[written:]
+        rc = proc.wait(timeout=max(0.1, deadline - time.monotonic()))
+        if rc != 0 or total == 0:
+            raise ValueError("Could not read clipboard image")
+        os.close(fd)
+        tmp_closed = True
+        os.replace(tmp_name, dest)
+        promoted = True
+        return total
+    except subprocess.TimeoutExpired as exc:
+        raise TimeoutError(f"Clipboard read exceeded {timeout:g}s deadline") from exc
+    finally:
+        if proc.poll() is None:
+            with contextlib.suppress(OSError):
+                proc.kill()
+            with contextlib.suppress(OSError):
+                proc.wait()
+        if not tmp_closed:
+            with contextlib.suppress(OSError):
+                os.close(fd)
+        if not promoted:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp_name)
 
 
 def _open_staging_paths(staging: Path) -> set[Path]:
@@ -2077,12 +2145,17 @@ def cmd_staging(a, _cfg):
     if a.cmd == "paste":
         if a.mime not in STAGING_MIME_EXT:
             raise ValueError(f"unsupported clipboard mime type: {a.mime}")
+        max_bytes = int(getattr(a, "max_bytes", MAX_PASTE_BYTES))
+        timeout = float(getattr(a, "timeout", PASTE_TIMEOUT_SEC))
+        if not (1 <= max_bytes <= MAX_PASTE_BYTES):
+            raise ValueError(f"max-bytes must be between 1 and {MAX_PASTE_BYTES}")
+        if not (0.05 <= timeout <= PASTE_TIMEOUT_SEC):
+            raise ValueError(f"timeout must be between 0.05 and {PASTE_TIMEOUT_SEC}")
         target = _validated_staging_target(a.file)
-        proc = subprocess.run(["wl-paste", "--type", a.mime], capture_output=True, check=False)
-        if proc.returncode != 0 or not proc.stdout:
-            raise ValueError("could not read clipboard image")
-        quibbit_fs.write_private_bytes(target, proc.stdout)
-        return {"ok": True, "path": str(target)}
+        size = _write_bounded_stream_to_private_file(
+            ["wl-paste", "--type", a.mime], target, max_bytes=max_bytes, timeout=timeout
+        )
+        return {"ok": True, "path": str(target), "bytes": size}
     if a.cmd == "record":
         target = _validated_staging_target(a.file)
         os.umask(0o077)
@@ -3592,6 +3665,8 @@ def build_parser() -> argparse.ArgumentParser:
     stps = st.add_parser("paste", parents=[json_parent])
     stps.add_argument("mime")
     stps.add_argument("file")
+    stps.add_argument("--max-bytes", type=int, default=MAX_PASTE_BYTES)
+    stps.add_argument("--timeout", type=float, default=PASTE_TIMEOUT_SEC)
     stps.set_defaults(fn=cmd_staging)
 
     # peers
@@ -3645,7 +3720,7 @@ def main(argv=None) -> int:
     try:
         cfg = load_config()
         result = args.fn(args, cfg)
-    except (ValueError, PermissionError) as exc:
+    except (ValueError, PermissionError, TimeoutError, RuntimeError) as exc:
         _out({"ok": False, "error": str(exc)}, args.json)
         print(f"quibbit-bridge: {exc}", file=sys.stderr)
         return 1

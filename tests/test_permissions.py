@@ -279,6 +279,63 @@ class PermissionsTest(unittest.TestCase):
             self.assertTrue(f.is_file())
             self.assertEqual(_mode(f), 0o600)
 
+    def test_staging_paste_enforces_byte_cap_and_deadline_and_kills_child(self):
+        stubs = self.tmp / "paste_stubs"
+        stubs.mkdir()
+        pid_file = self.tmp / "wl_paste.pid"
+        mode_file = self.tmp / "wl_paste.mode"
+        wl_paste = stubs / "wl-paste"
+        wl_paste.write_text(
+            f"""#!/usr/bin/env python3
+import os, sys, time
+open({str(pid_file)!r}, "w").write(str(os.getpid()))
+mode = open({str(mode_file)!r}).read().strip()
+if mode == "oversized":
+    # Stream 10 MiB + 1 byte in 64 KiB chunks, then linger if not killed.
+    chunk = b"x" * 65536
+    for _ in range(160):
+        sys.stdout.buffer.write(chunk)
+    sys.stdout.buffer.write(b"x")
+    sys.stdout.buffer.flush()
+    time.sleep(5)
+elif mode == "stalled":
+    time.sleep(10)
+""",
+            encoding="utf-8",
+        )
+        wl_paste.chmod(0o755)
+        env = {**self.env, "PATH": f"{stubs}:{os.environ['PATH']}"}
+        staging = self.data_home / "quibbit-bridge" / ".staging"
+        target = staging / "paste-99-1.png"
+
+        # 1. Oversized default cap (>10 MiB) aborts early, leaves no file or .tmp, kills wl-paste.
+        mode_file.write_text("oversized", encoding="utf-8")
+        res_big = subprocess.run(
+            [sys.executable, str(BRIDGE_PATH), "staging", "paste", "image/png", str(target), "--json"],
+            env=env, capture_output=True, text=True, timeout=5,
+        )
+        self.assertNotEqual(res_big.returncode, 0)
+        self.assertIn("limit", json.loads(res_big.stdout)["error"])
+        self.assertFalse(target.exists())
+        self.assertEqual(list(staging.iterdir()), [])
+        big_pid = int(pid_file.read_text().strip())
+        with self.assertRaises(ProcessLookupError):
+            os.kill(big_pid, 0)
+
+        # 2. Stalled clipboard source aborts at deadline, leaves no file or .tmp, kills wl-paste.
+        mode_file.write_text("stalled", encoding="utf-8")
+        res_slow = subprocess.run(
+            [sys.executable, str(BRIDGE_PATH), "staging", "paste", "image/png", str(target), "--timeout", "0.2", "--json"],
+            env=env, capture_output=True, text=True, timeout=5,
+        )
+        self.assertNotEqual(res_slow.returncode, 0)
+        self.assertIn("deadline", json.loads(res_slow.stdout)["error"])
+        self.assertFalse(target.exists())
+        self.assertEqual(list(staging.iterdir()), [])
+        slow_pid = int(pid_file.read_text().strip())
+        with self.assertRaises(ProcessLookupError):
+            os.kill(slow_pid, 0)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
