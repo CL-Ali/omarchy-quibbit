@@ -153,6 +153,11 @@ class BridgeTest(unittest.TestCase):
         everything = self.run_cli("notes", "list", "--include-private")
         self.assertEqual(sorted(n["title"] for n in everything), ["Private", "Public"])
 
+    def test_a_task_needs_a_title(self):
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.run_cli("tasks", "add", "   ")
+        self.assertEqual(self.run_cli("tasks", "list"), [])
+
     def test_v1_migration_and_priority_mapping(self):
         data_dir = self.tmp / "data" / "quibbit-bridge"
         data_dir.mkdir(parents=True)

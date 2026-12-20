@@ -1149,6 +1149,8 @@ def tasks_add(a, cfg):
         parsed_prio = parsed_repeat = None
         if not parsed_rem:
             title, parsed_rem, parsed_prio, parsed_repeat = parse_natural(title)
+        if not (title.strip() or str(a.text or "").strip()):
+            raise ValueError("a task needs a title")
         rem = _normalize_reminder_input(getattr(a, "due", None)) or (parsed_rem or None)
         raw_cats = getattr(a, "cat", None) or []
         cats = normalize_categories(raw_cats if any(str(c).strip() for c in raw_cats) else ["Main tasks"])
