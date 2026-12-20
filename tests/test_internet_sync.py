@@ -20,12 +20,17 @@ import quibbit_net as net  # noqa: E402
 BRIDGE = HERE.parent / "bin/quibbit-bridge"
 CODE = "TEST-CODE-2345"
 
+# Sealing and the internet routes need python-cryptography. Skip them when it
+# is missing so the rest of the suite still runs.
+needs_cryptography = unittest.skipUnless(net.available(), "python-cryptography is not installed")
+
 
 def local():
     return ["127.0.0.1"]
 
 
 class Pieces(unittest.TestCase):
+    @needs_cryptography
     def test_only_the_pairing_code_opens_a_message(self):
         blob = net.Box(CODE).pack({"k": "req", "id": "1"}, b"secret note")
         self.assertNotIn(b"secret", blob)
@@ -116,6 +121,7 @@ class Pieces(unittest.TestCase):
             sock.close()
 
 
+@needs_cryptography
 class Routes(unittest.TestCase):
     def setUp(self):
         self.server = fake_ntfy.Server().start()
@@ -164,6 +170,7 @@ class Routes(unittest.TestCase):
         self.assertEqual(len(self.calls), 1)
 
 
+@needs_cryptography
 class RealDaemon(unittest.TestCase):
     def test_a_far_away_phone_syncs_with_the_daemon(self):
         server = fake_ntfy.Server().start()
