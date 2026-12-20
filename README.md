@@ -117,14 +117,16 @@ omarchy pkg add python-cryptography libnotify wl-clipboard mpv
 quibbit-bridge tasks add "Call Sam tomorrow 6pm p1"
 quibbit-bridge tasks list
 quibbit-bridge notes add "First idea" --title "Ideas"
+quibbit-bridge habits list
+quibbit-bridge goals list
 quibbit-bridge status
 quibbit-bridge sync
 quibbit-bridge export > quibbit-backup.json
-quibbit-bridge shortcuts add          # or: remove, status
 quibbit-bridge pair --reset           # new pairing code
 ```
 
 Add `--json` for machine-readable output, and `--help` after any command.
+The [command line reference](docs/CLI.md) lists every command and option.
 
 ## Settings
 
