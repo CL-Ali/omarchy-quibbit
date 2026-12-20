@@ -2571,6 +2571,19 @@ def _format_http_host(host: str) -> str:
     return host
 
 
+def split_host_port(value: str, default_port: int) -> tuple[str, int]:
+    """'host:port' -> (host, port); a bare host keeps `default_port`.
+
+    Never raises: a malformed entry stays a host and fails the usual way.
+    """
+    text = str(value or "").strip()
+    if text.count(":") == 1:
+        host, _, port = text.partition(":")
+        if host and port.isdigit():
+            return host, int(port)
+    return text, default_port
+
+
 def _http_req(host: str, port: int, path: str, cfg: dict[str, Any], method: str = "GET", body: bytes | None = None, timeout: float = 3.0) -> tuple[int, bytes]:
     url = f"http://{_format_http_host(host)}:{port}{path}"
     ts = str(int(time.time()))
@@ -3159,11 +3172,8 @@ class SyncDaemon:
         # 3. Manual peers from config
         for mp in self.cfg.get("manual_peers", []) or []:
             if isinstance(mp, str) and mp.strip():
-                if ":" in mp and mp.count(":") == 1:
-                    h, p = mp.split(":", 1)
-                    add(h, int(p), "manual")
-                else:
-                    add(mp, self.http_port, "manual")
+                host, hport = split_host_port(mp, self.http_port)
+                add(host, hport, "manual")
 
         # 4. Previously synced peers
         saved_peers = _read_json("peers", {})
@@ -3282,11 +3292,8 @@ def cmd_sync(a, cfg):
     targets: list[tuple[str, int, str]] = []
     port = int(cfg.get("http_port", DEFAULT_HTTP_PORT))
     if explicit_peer:
-        if ":" in explicit_peer and explicit_peer.count(":") == 1:
-            h, p = explicit_peer.split(":", 1)
-            targets.append((h, int(p), "manual"))
-        else:
-            targets.append((explicit_peer, port, "manual"))
+        host, hport = split_host_port(explicit_peer, port)
+        targets.append((host, hport, "manual"))
     else:
         for h, p in _discover_udp_once(cfg, timeout=0.6):
             targets.append((h, p, "udp-lan"))
@@ -3296,7 +3303,8 @@ def cmd_sync(a, cfg):
                 targets.append((tp["host"], port, "tailscale"))
         for mp in cfg.get("manual_peers", []) or []:
             if isinstance(mp, str) and mp.strip():
-                targets.append((mp.strip(), port, "manual"))
+                host, hport = split_host_port(mp, port)
+                targets.append((host, hport, "manual"))
         saved = _read_json("peers", {})
         if isinstance(saved, dict):
             for sp in saved.values():
@@ -3318,7 +3326,7 @@ def cmd_sync(a, cfg):
         except Exception as exc:
             errors.append({"host": h, "port": p, "transport": tr, "error": str(exc)})
     out = {"ok": True, "syncedPeers": results, "rev": get_meta()["rev"]}
-    if explicit_peer and errors:
+    if errors:
         out["errors"] = errors
     return out
 

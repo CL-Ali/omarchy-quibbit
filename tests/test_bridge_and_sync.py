@@ -2,6 +2,7 @@
 """Unit & integration tests for quibbit-bridge models, CLI, and P2P sync."""
 from __future__ import annotations
 
+import http.server
 import importlib.machinery
 import importlib.util
 import json
@@ -11,11 +12,36 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
 
 BRIDGE_PATH = Path(__file__).resolve().parent.parent / "bin" / "quibbit-bridge"
+
+
+def free_port() -> int:
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    port = s.getsockname()[1]
+    s.close()
+    return port
+
+
+class RefusingServer(http.server.BaseHTTPRequestHandler):
+    """A peer that records the request and refuses the pairing code."""
+
+    hits: list[str] = []
+
+    def do_GET(self):
+        RefusingServer.hits.append(self.path)
+        self.send_response(403)
+        self.send_header("Content-Length", "2")
+        self.end_headers()
+        self.wfile.write(b"{}")
+
+    def log_message(self, *_args):
+        pass
 
 
 def load_bridge_module():
@@ -45,6 +71,35 @@ class BridgeTest(unittest.TestCase):
             text=True,
         )
         return json.loads(out)
+
+    def test_split_host_port(self):
+        mod = load_bridge_module()
+        self.assertEqual(mod.split_host_port("192.168.1.5:1234", 80), ("192.168.1.5", 1234))
+        self.assertEqual(mod.split_host_port(" 192.168.1.5 ", 80), ("192.168.1.5", 80))
+        self.assertEqual(mod.split_host_port("192.168.1.5:notaport", 80), ("192.168.1.5:notaport", 80))
+
+    def test_manual_peer_with_port_is_dialled_by_plain_sync(self):
+        RefusingServer.hits = []
+        server = http.server.HTTPServer(("127.0.0.1", 0), RefusingServer)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        port = server.server_address[1]
+        cfg_dir = self.tmp / "config" / "quibbit-bridge"
+        cfg_dir.mkdir(parents=True, exist_ok=True)
+        (cfg_dir / "config.json").write_text(json.dumps({
+            "http_port": free_port(), "udp_port": free_port(), "sync_secret": "TEST-CODE-2345",
+            "lan_udp_sync": False, "tailscale_sync": False, "manual_peers": [],
+        }))
+        try:
+            self.run_cli("peers", "add", f"127.0.0.1:{port}")
+            res = self.run_cli("sync")
+        finally:
+            server.shutdown()
+            server.server_close()
+        self.assertTrue(RefusingServer.hits, "sync must dial the port given to peers add")
+        self.assertEqual(res["syncedPeers"], [])
+        self.assertEqual(len(res["errors"]), 1)
+        self.assertEqual(res["errors"][0]["port"], port)
+        self.assertEqual(res["errors"][0]["transport"], "manual")
 
     def test_v1_migration_and_priority_mapping(self):
         data_dir = self.tmp / "data" / "quibbit-bridge"
