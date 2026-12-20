@@ -146,6 +146,13 @@ class BridgeTest(unittest.TestCase):
         )
         self.assertEqual(accepted.returncode, 0)
 
+    def test_private_notes_are_hidden_unless_asked(self):
+        self.run_cli("notes", "add", "Secret body", "--title", "Private", "--private")
+        self.run_cli("notes", "add", "Public body", "--title", "Public")
+        self.assertEqual([n["title"] for n in self.run_cli("notes", "list")], ["Public"])
+        everything = self.run_cli("notes", "list", "--include-private")
+        self.assertEqual(sorted(n["title"] for n in everything), ["Private", "Public"])
+
     def test_v1_migration_and_priority_mapping(self):
         data_dir = self.tmp / "data" / "quibbit-bridge"
         data_dir.mkdir(parents=True)

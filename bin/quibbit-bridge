@@ -764,12 +764,13 @@ def cmd_pair(a, cfg):
 def notes_list(a, _cfg):
     with store_lock(shared=True):
         notes = load_notes()
-    if not getattr(a, "include_private", False):
-        pass  # Return all; UI handles eye toggle for private notes
+    include_private = bool(getattr(a, "include_private", False))
     search = (getattr(a, "search", "") or "").lower().strip()
     cat = (getattr(a, "category", "") or "").lower().strip()
     out = []
     for n in notes:
+        if n.get("isPrivate") and not include_private:
+            continue
         if cat and n.get("category", "General").lower() != cat:
             continue
         if search and search not in (n.get("title", "") + "\n" + n.get("content", "")).lower():
