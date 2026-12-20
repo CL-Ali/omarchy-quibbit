@@ -133,6 +133,19 @@ class BridgeTest(unittest.TestCase):
             server.server_close()
         self.assertTrue(RefusingServer.hits, "the running daemon must use the peer added to config")
 
+    def test_a_refused_command_exits_nonzero(self):
+        refused = subprocess.run(
+            [sys.executable, str(BRIDGE_PATH), "notes", "save", "missing", "--title", "x", "--json"],
+            env=self.env, capture_output=True, text=True,
+        )
+        self.assertEqual(refused.returncode, 1)
+        self.assertEqual(json.loads(refused.stdout), {"ok": False, "error": "note not found"})
+        accepted = subprocess.run(
+            [sys.executable, str(BRIDGE_PATH), "notes", "list", "--json"],
+            env=self.env, capture_output=True, text=True,
+        )
+        self.assertEqual(accepted.returncode, 0)
+
     def test_v1_migration_and_priority_mapping(self):
         data_dir = self.tmp / "data" / "quibbit-bridge"
         data_dir.mkdir(parents=True)
