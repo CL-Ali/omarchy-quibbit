@@ -152,7 +152,8 @@ Singleton {
 
   function refreshNotes() {
     if (notesProc.running) { _notesQueued = true; return }
-    notesProc.command = shellCommand("notes list --json")
+    // Private notes come too: the workspace eye toggle decides whether they show.
+    notesProc.command = shellCommand("notes list --include-private --json")
     notesProc.running = true
   }
 

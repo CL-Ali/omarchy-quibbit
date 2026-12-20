@@ -2,6 +2,7 @@
 """Unit & integration tests for quibbit-bridge models, CLI, and P2P sync."""
 from __future__ import annotations
 
+import http.server
 import importlib.machinery
 import importlib.util
 import json
@@ -11,11 +12,36 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
 
 BRIDGE_PATH = Path(__file__).resolve().parent.parent / "bin" / "quibbit-bridge"
+
+
+def free_port() -> int:
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    port = s.getsockname()[1]
+    s.close()
+    return port
+
+
+class RefusingServer(http.server.BaseHTTPRequestHandler):
+    """A peer that records the request and refuses the pairing code."""
+
+    hits: list[str] = []
+
+    def do_GET(self):
+        RefusingServer.hits.append(self.path)
+        self.send_response(403)
+        self.send_header("Content-Length", "2")
+        self.end_headers()
+        self.wfile.write(b"{}")
+
+    def log_message(self, *_args):
+        pass
 
 
 def load_bridge_module():
@@ -45,6 +71,92 @@ class BridgeTest(unittest.TestCase):
             text=True,
         )
         return json.loads(out)
+
+    def test_split_host_port(self):
+        mod = load_bridge_module()
+        self.assertEqual(mod.split_host_port("192.168.1.5:1234", 80), ("192.168.1.5", 1234))
+        self.assertEqual(mod.split_host_port(" 192.168.1.5 ", 80), ("192.168.1.5", 80))
+        self.assertEqual(mod.split_host_port("192.168.1.5:notaport", 80), ("192.168.1.5:notaport", 80))
+
+    def test_manual_peer_with_port_is_dialled_by_plain_sync(self):
+        RefusingServer.hits = []
+        server = http.server.HTTPServer(("127.0.0.1", 0), RefusingServer)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        port = server.server_address[1]
+        cfg_dir = self.tmp / "config" / "quibbit-bridge"
+        cfg_dir.mkdir(parents=True, exist_ok=True)
+        (cfg_dir / "config.json").write_text(json.dumps({
+            "http_port": free_port(), "udp_port": free_port(), "sync_secret": "TEST-CODE-2345",
+            "lan_udp_sync": False, "tailscale_sync": False, "manual_peers": [],
+        }))
+        try:
+            self.run_cli("peers", "add", f"127.0.0.1:{port}")
+            res = self.run_cli("sync")
+        finally:
+            server.shutdown()
+            server.server_close()
+        self.assertTrue(RefusingServer.hits, "sync must dial the port given to peers add")
+        self.assertEqual(res["syncedPeers"], [])
+        self.assertEqual(len(res["errors"]), 1)
+        self.assertEqual(res["errors"][0]["port"], port)
+        self.assertEqual(res["errors"][0]["transport"], "manual")
+
+    def test_daemon_uses_a_peer_added_after_it_started(self):
+        RefusingServer.hits = []
+        server = http.server.HTTPServer(("127.0.0.1", 0), RefusingServer)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        port = server.server_address[1]
+        root = self.tmp / "reload"
+        (root / "config" / "quibbit-bridge").mkdir(parents=True)
+        (root / "data").mkdir(parents=True)
+        (root / "config" / "quibbit-bridge" / "config.json").write_text(json.dumps({
+            "http_port": free_port(), "udp_port": free_port(), "sync_interval_seconds": 2,
+            "sync_secret": "TEST-CODE-2345", "notifications": False,
+            "lan_udp_sync": False, "tailscale_sync": False, "manual_peers": [],
+        }))
+        env = {**os.environ, "XDG_DATA_HOME": str(root / "data"), "XDG_CONFIG_HOME": str(root / "config")}
+        daemon = subprocess.Popen([sys.executable, str(BRIDGE_PATH), "daemon"], env=env, stderr=subprocess.DEVNULL)
+        try:
+            time.sleep(0.7)
+            subprocess.check_output(
+                [sys.executable, str(BRIDGE_PATH), "peers", "add", f"127.0.0.1:{port}", "--json"],
+                env=env, text=True,
+            )
+            for _ in range(20):
+                if RefusingServer.hits:
+                    break
+                time.sleep(0.25)
+        finally:
+            daemon.terminate()
+            daemon.wait(timeout=3)
+            server.shutdown()
+            server.server_close()
+        self.assertTrue(RefusingServer.hits, "the running daemon must use the peer added to config")
+
+    def test_a_refused_command_exits_nonzero(self):
+        refused = subprocess.run(
+            [sys.executable, str(BRIDGE_PATH), "notes", "save", "missing", "--title", "x", "--json"],
+            env=self.env, capture_output=True, text=True,
+        )
+        self.assertEqual(refused.returncode, 1)
+        self.assertEqual(json.loads(refused.stdout), {"ok": False, "error": "note not found"})
+        accepted = subprocess.run(
+            [sys.executable, str(BRIDGE_PATH), "notes", "list", "--json"],
+            env=self.env, capture_output=True, text=True,
+        )
+        self.assertEqual(accepted.returncode, 0)
+
+    def test_private_notes_are_hidden_unless_asked(self):
+        self.run_cli("notes", "add", "Secret body", "--title", "Private", "--private")
+        self.run_cli("notes", "add", "Public body", "--title", "Public")
+        self.assertEqual([n["title"] for n in self.run_cli("notes", "list")], ["Public"])
+        everything = self.run_cli("notes", "list", "--include-private")
+        self.assertEqual(sorted(n["title"] for n in everything), ["Private", "Public"])
+
+    def test_a_task_needs_a_title(self):
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.run_cli("tasks", "add", "   ")
+        self.assertEqual(self.run_cli("tasks", "list"), [])
 
     def test_v1_migration_and_priority_mapping(self):
         data_dir = self.tmp / "data" / "quibbit-bridge"
