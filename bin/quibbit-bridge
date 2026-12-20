@@ -3184,10 +3184,25 @@ class SyncDaemon:
 
         return candidates
 
+    def _reload_config(self) -> None:
+        """Pick up edited settings (peers, interval) without restarting.
+
+        The ports are fixed at start: they belong to open sockets.
+        """
+        try:
+            fresh = load_config()
+        except (OSError, PermissionError):
+            return
+        # Assign keys in place: other threads read this same dict, and emptying
+        # it first would leave them without the pairing code for a moment.
+        for key, value in fresh.items():
+            self.cfg[key] = value
+
     def _peer_sync_loop(self) -> None:
-        interval = max(2, int(self.cfg.get("sync_interval_seconds", 5)))
         peer_last_rev: dict[str, int] = {}
         while not self.stop_event.is_set():
+            self._reload_config()
+            interval = max(2, int(self.cfg.get("sync_interval_seconds", 5)))
             my_id = get_meta()["deviceId"]
             for host, port, transport in self._collect_candidate_peers():
                 if self.stop_event.is_set():
@@ -3356,6 +3371,7 @@ def peers_rm(a, cfg):
     peers = [p for p in (cfg.get("manual_peers", []) or []) if p != a.host]
     cfg["manual_peers"] = peers
     save_config(cfg)
+    notify_daemon_udp(cfg)
     return {"ok": True, "manualPeers": peers}
 
 

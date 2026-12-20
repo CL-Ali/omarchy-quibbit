@@ -101,6 +101,38 @@ class BridgeTest(unittest.TestCase):
         self.assertEqual(res["errors"][0]["port"], port)
         self.assertEqual(res["errors"][0]["transport"], "manual")
 
+    def test_daemon_uses_a_peer_added_after_it_started(self):
+        RefusingServer.hits = []
+        server = http.server.HTTPServer(("127.0.0.1", 0), RefusingServer)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        port = server.server_address[1]
+        root = self.tmp / "reload"
+        (root / "config" / "quibbit-bridge").mkdir(parents=True)
+        (root / "data").mkdir(parents=True)
+        (root / "config" / "quibbit-bridge" / "config.json").write_text(json.dumps({
+            "http_port": free_port(), "udp_port": free_port(), "sync_interval_seconds": 2,
+            "sync_secret": "TEST-CODE-2345", "notifications": False,
+            "lan_udp_sync": False, "tailscale_sync": False, "manual_peers": [],
+        }))
+        env = {**os.environ, "XDG_DATA_HOME": str(root / "data"), "XDG_CONFIG_HOME": str(root / "config")}
+        daemon = subprocess.Popen([sys.executable, str(BRIDGE_PATH), "daemon"], env=env, stderr=subprocess.DEVNULL)
+        try:
+            time.sleep(0.7)
+            subprocess.check_output(
+                [sys.executable, str(BRIDGE_PATH), "peers", "add", f"127.0.0.1:{port}", "--json"],
+                env=env, text=True,
+            )
+            for _ in range(20):
+                if RefusingServer.hits:
+                    break
+                time.sleep(0.25)
+        finally:
+            daemon.terminate()
+            daemon.wait(timeout=3)
+            server.shutdown()
+            server.server_close()
+        self.assertTrue(RefusingServer.hits, "the running daemon must use the peer added to config")
+
     def test_v1_migration_and_priority_mapping(self):
         data_dir = self.tmp / "data" / "quibbit-bridge"
         data_dir.mkdir(parents=True)
