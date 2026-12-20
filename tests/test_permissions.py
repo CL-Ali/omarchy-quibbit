@@ -286,7 +286,7 @@ class PermissionsTest(unittest.TestCase):
         mode_file = self.tmp / "wl_paste.mode"
         wl_paste = stubs / "wl-paste"
         wl_paste.write_text(
-            f"""#!/usr/bin/env python3
+            f"""#!{sys.executable}
 import os, sys, time
 open({str(pid_file)!r}, "w").write(str(os.getpid()))
 mode = open({str(mode_file)!r}).read().strip()
