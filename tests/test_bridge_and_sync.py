@@ -309,6 +309,19 @@ class BridgeTest(unittest.TestCase):
             proc1.wait(timeout=3)
             proc2.wait(timeout=3)
 
+    def test_saving_an_empty_due_clears_the_reminder(self):
+        t = self.run_cli("tasks", "add", "Pay rent", "--due", "2026-12-25 9am", "--repeat", "monthly")
+        self.assertEqual(t["task"]["reminderAt"], "2026-12-25T09:00:00")
+        saved = self.run_cli("tasks", "save", t["id"], "--due", "")
+        self.assertIsNone(saved["task"]["reminderAt"])
+        self.assertEqual(saved["task"]["due"], "")
+        self.assertNotIn("repeat", saved["task"])
+        self.assertIsNone(self.run_cli("tasks", "list")[0]["reminderAt"])
+        # The old `due` field still migrates when no reminderAt is present.
+        mod = load_bridge_module()
+        old = mod.normalize_task({"id": "t", "title": "Old", "due": "2026-12-01"}, from_v1=True)
+        self.assertEqual(old["reminderAt"], "2026-12-01T09:00:00")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

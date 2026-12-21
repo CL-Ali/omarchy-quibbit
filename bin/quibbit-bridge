@@ -373,7 +373,10 @@ def normalize_task(raw: dict[str, Any], from_v1: bool = False) -> dict[str, Any]
         description = None
 
     reminder_at = raw.get("reminderAt")
-    if reminder_at is None and raw.get("due"):
+    # `due` is the old (v1) field name: read it only when the task has no
+    # reminderAt at all. A task whose reminder was cleared carries reminderAt:
+    # None and a stale `due` copy, which must not bring the reminder back.
+    if reminder_at is None and "reminderAt" not in raw and raw.get("due"):
         due_str = str(raw.get("due") or "").strip()
         if due_str:
             reminder_at = due_str if "T" in due_str else f"{due_str}T09:00:00"
