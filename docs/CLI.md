@@ -97,9 +97,9 @@ Create a task. `TEXT` is the title and may carry `@tomorrow`, `@18:30`, `p1` or
 
 **`tasks save ID [TEXT] [options]`**
 Change a task; `TEXT` replaces the title and the options are those of `add`.
-An empty value clears `--desc`, `--contact-via`, `--repeat` and the image
-list; `--cat ""` puts the task back in *Main tasks* and `--goal-id ""` unlinks
-the goal.
+An empty value clears `--desc`, `--due`, `--contact-via`, `--repeat` and the
+image list; `--cat ""` puts the task back in *Main tasks* and `--goal-id ""`
+unlinks the goal.
 
 **`tasks done ID`**, **`tasks undone ID`**
 Mark a task done or open again. A repeating task done prints the id of the

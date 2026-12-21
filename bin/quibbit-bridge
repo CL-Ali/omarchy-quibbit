@@ -3508,7 +3508,7 @@ def build_parser() -> argparse.ArgumentParser:
     ts.add_argument("id", help="task id")
     ts.add_argument("text", nargs="?", help="new title")
     ts.add_argument("--desc", help="new description; an empty value clears it")
-    ts.add_argument("--due", help="new reminder")
+    ts.add_argument("--due", help="new reminder; an empty value clears it")
     ts.add_argument("--priority", help="1 urgent to 4 normal")
     ts.add_argument("--cat", action="append", help="category; repeat for more, an empty value resets to Main tasks")
     ts.add_argument("--goal-id", help="goal id; an empty value unlinks the task")
